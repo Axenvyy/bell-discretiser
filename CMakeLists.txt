@@ -1,0 +1,19 @@
+cmake_minimum_required(VERSION 3.16)
+project(BellDiscretiser VERSION 1.0.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+add_library(bell_discretiser src/bell_discretiser.cpp)
+target_include_directories(bell_discretiser PUBLIC include)
+
+if(WIN32)
+    add_executable(bell-discretiser WIN32 src/win32_app.cpp)
+    target_link_libraries(bell-discretiser PRIVATE bell_discretiser comctl32 comdlg32 gdi32 user32)
+endif()
+
+enable_testing()
+add_executable(core_tests tests/core_tests.cpp)
+target_link_libraries(core_tests PRIVATE bell_discretiser)
+add_test(NAME bell-core COMMAND core_tests)
