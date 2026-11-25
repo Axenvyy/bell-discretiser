@@ -1,6 +1,14 @@
+#ifndef UNICODE
+#define UNICODE
+#endif
+#ifndef _UNICODE
+#define _UNICODE
+#endif
+
 #include "bell_discretiser.h"
 
 #include <windows.h>
+#include <windowsx.h>
 #include <commctrl.h>
 #include <commdlg.h>
 
@@ -28,6 +36,12 @@ constexpr int kGrainTrack = 203;
 constexpr int kEstimateButton = 300;
 constexpr int kExportButton = 301;
 constexpr int kResetScaleButton = 302;
+constexpr int kZoomInButton = 303;
+constexpr int kZoomOutButton = 304;
+constexpr UINT_PTR kZoomTimer = 1;
+constexpr double kZoomStep = 1.2;
+constexpr double kMinZoom = 0.1;
+constexpr double kMaxZoom = 32.0;
 
 struct Range {
     double minimum;
@@ -51,6 +65,14 @@ std::optional<bell::FitResult> g_fit;
 std::wstring g_status = L"Adjust the controls to explore the normalized Gaussian and its grain histogram.";
 bool g_syncing_controls = false;
 double g_plot_half_range = 0.0;
+double g_zoom_base_half_range = 1.0;
+double g_zoom = 1.0;
+double g_zoom_target = 1.0;
+double g_center_blend = 0.0;
+bool g_zoom_active = false;
+ULONGLONG g_zoom_last_tick = 0;
+HWND g_hover_button = nullptr;
+HBRUSH g_control_background = nullptr;
 
 std::wstring format_number(double value) {
     std::wostringstream text;
@@ -153,6 +175,32 @@ void set_status(const std::wstring& text) {
     InvalidateRect(g_window, nullptr, FALSE);
 }
 
+void change_zoom(double steps) {
+    if (!g_zoom_active) {
+        g_zoom_base_half_range = g_plot_half_range > 0.0 ? g_plot_half_range : 1.0;
+        g_zoom_active = true;
+    }
+    g_zoom_target = std::clamp(g_zoom_target * std::pow(kZoomStep, steps),
+                               kMinZoom, kMaxZoom);
+    g_zoom_last_tick = GetTickCount64();
+    if (SetTimer(g_window, kZoomTimer, 16, nullptr) == 0) {
+        g_zoom = g_zoom_target;
+        g_center_blend = 1.0;
+        set_status(L"Zoom animation could not start; zoom was applied immediately.");
+    }
+    InvalidateRect(g_window, nullptr, FALSE);
+}
+
+void reset_zoom() {
+    KillTimer(g_window, kZoomTimer);
+    g_zoom_active = false;
+    g_zoom = 1.0;
+    g_zoom_target = 1.0;
+    g_center_blend = 0.0;
+    update_plot_range(true);
+    set_status(L"Graph scale reset to the current histogram support.");
+}
+
 void draw_text(HDC dc, const wchar_t* text, RECT rect, COLORREF color, int size,
                int weight = FW_NORMAL, UINT format = DT_LEFT | DT_VCENTER | DT_SINGLELINE) {
     SetTextColor(dc, color);
@@ -229,7 +277,16 @@ int map_y(double y, double y_max, const RECT& plot) {
 }
 
 std::pair<double, double> plot_x_bounds() {
+    if (g_zoom_active) {
+        const double half_range = g_zoom_base_half_range / g_zoom;
+        const double center = g_parameters.mean * g_center_blend;
+        return {center - half_range, center + half_range};
+    }
     return {-g_plot_half_range, g_plot_half_range};
+}
+
+double plot_y_max(double unzoomed_max) {
+    return unzoomed_max / g_zoom;
 }
 
 void draw_density_curve(HDC dc, const RECT& plot, double axis_min, double axis_max,
@@ -241,7 +298,8 @@ void draw_density_curve(HDC dc, const RECT& plot, double axis_min, double axis_m
     for (int i = 0; i <= kSamples; ++i) {
         const double x = curve_min + (curve_max - curve_min) * i / kSamples;
         const int px = map_x(x, axis_min, axis_max, plot);
-        const int py = map_y(bell::normal_density(x, mean, sigma), y_max, plot);
+        const double density = bell::normal_density(x, mean, sigma);
+        const int py = map_y(std::min(density, y_max * 1024.0), y_max, plot);
         if (i == 0) {
             MoveToEx(dc, px, py, nullptr);
         } else {
@@ -264,19 +322,24 @@ void draw_density_panel(HDC dc, RECT panel) {
         return;
     }
 
-    const double curve_min = g_histogram.bins.front().lower;
-    const double curve_max = g_histogram.bins.back().upper;
     const auto x_bounds = plot_x_bounds();
     const double x_min = x_bounds.first;
     const double x_max = x_bounds.second;
-    constexpr double y_max = 4.2;
+    const double curve_min = std::max(g_histogram.bins.front().lower, x_min);
+    const double curve_max = std::min(g_histogram.bins.back().upper, x_max);
+    const double y_max = plot_y_max(4.2);
     RECT plot = {panel.left + 87, panel.top + 70, panel.right - 28, panel.bottom - 42};
     draw_axes(dc, plot, y_max, x_min, x_max, L"density");
-    draw_density_curve(dc, plot, x_min, x_max, curve_min, curve_max, y_max,
-                       g_parameters.mean, g_parameters.sigma, RGB(80, 190, 255), 3);
-    if (g_fit.has_value()) {
+    if (curve_min < curve_max) {
+        const int saved = SaveDC(dc);
+        IntersectClipRect(dc, plot.left, plot.top, plot.right, plot.bottom);
         draw_density_curve(dc, plot, x_min, x_max, curve_min, curve_max, y_max,
-                           g_fit->mean, g_fit->sigma, RGB(255, 178, 89), 2);
+                           g_parameters.mean, g_parameters.sigma, RGB(80, 190, 255), 3);
+        if (g_fit.has_value()) {
+            draw_density_curve(dc, plot, x_min, x_max, curve_min, curve_max, y_max,
+                               g_fit->mean, g_fit->sigma, RGB(255, 178, 89), 2);
+        }
+        RestoreDC(dc, saved);
     }
 
     RECT legend = {plot.left + 12, plot.top + 8, plot.right - 5, plot.top + 25};
@@ -308,20 +371,27 @@ void draw_histogram_panel(HDC dc, RECT panel) {
     const auto x_bounds = plot_x_bounds();
     const double x_min = x_bounds.first;
     const double x_max = x_bounds.second;
-    constexpr double y_max = 1.05;
+    const double y_max = plot_y_max(1.05);
     RECT plot = {panel.left + 87, panel.top + 70, panel.right - 28, panel.bottom - 42};
     draw_axes(dc, plot, y_max, x_min, x_max, L"mass / bin");
 
     const COLORREF bar_color = RGB(119, 124, 255);
     HBRUSH brush = CreateSolidBrush(bar_color);
+    const int saved = SaveDC(dc);
+    IntersectClipRect(dc, plot.left, plot.top, plot.right, plot.bottom);
     for (const bell::Bin& bin : g_histogram.bins) {
-        const int left = map_x(bin.lower, x_min, x_max, plot) + 1;
-        const int right = std::max(left + 1, map_x(bin.upper, x_min, x_max, plot) - 1);
+        if (bin.upper <= x_min || bin.lower >= x_max) {
+            continue;
+        }
+        const int left = map_x(std::max(bin.lower, x_min), x_min, x_max, plot) + 1;
+        const int right = std::max(left + 1,
+                                   map_x(std::min(bin.upper, x_max), x_min, x_max, plot) - 1);
         const int top = map_y(static_cast<double>(bin.grains) * g_parameters.grain_size,
                               y_max, plot);
         RECT bar = {left, top, right, plot.bottom};
         FillRect(dc, &bar, brush);
     }
+    RestoreDC(dc, saved);
     DeleteObject(brush);
 }
 
@@ -361,6 +431,10 @@ void draw_window(HDC dc, RECT client) {
               RGB(177, 193, 212), 12);
     std::wostringstream summary;
     summary << g_histogram.bins.size() << L" visible bins   ·   normalized area = 1";
+    if (g_zoom_active) {
+        summary << L"   ·   zoom " << std::fixed << std::setprecision(0)
+                << g_zoom * 100.0 << L"%";
+    }
     if (g_fit.has_value()) {
         summary << L"   ·   fit μ = " << format_number(g_fit->mean) << L", σ = "
                 << format_number(g_fit->sigma);
@@ -381,15 +455,92 @@ void layout_controls(HWND window) {
         MoveWindow(g_edits[i], x + group_width - 84, 68, 84, 26, TRUE);
         MoveWindow(g_tracks[i], x, 101, group_width, 35, TRUE);
     }
-    const int button_width = 120;
+    const int button_width = 116;
     const int button_gap = 10;
-    const int button_x = width - side - 3 * button_width - 2 * button_gap;
+    const int button_x = width - side - 5 * button_width - 4 * button_gap;
     MoveWindow(GetDlgItem(window, kEstimateButton), button_x, 158, button_width, 32, TRUE);
     MoveWindow(GetDlgItem(window, kExportButton), button_x + button_width + button_gap, 158,
                button_width, 32, TRUE);
-    MoveWindow(GetDlgItem(window, kResetScaleButton),
+    MoveWindow(GetDlgItem(window, kZoomOutButton),
                button_x + 2 * (button_width + button_gap), 158, button_width, 32, TRUE);
+    MoveWindow(GetDlgItem(window, kZoomInButton),
+               button_x + 3 * (button_width + button_gap), 158, button_width, 32, TRUE);
+    MoveWindow(GetDlgItem(window, kResetScaleButton),
+               button_x + 4 * (button_width + button_gap), 158, button_width, 32, TRUE);
     InvalidateRect(window, nullptr, FALSE);
+}
+
+LRESULT CALLBACK button_subclass(HWND button, UINT message, WPARAM wparam, LPARAM lparam,
+                                 UINT_PTR subclass_id, DWORD_PTR) {
+    if (message == WM_MOUSEMOVE && g_hover_button != button) {
+        HWND previous = g_hover_button;
+        g_hover_button = button;
+        if (previous != nullptr) {
+            InvalidateRect(previous, nullptr, FALSE);
+        }
+        TRACKMOUSEEVENT tracking = {sizeof(tracking), TME_LEAVE, button, 0};
+        TrackMouseEvent(&tracking);
+        InvalidateRect(button, nullptr, FALSE);
+    } else if (message == WM_MOUSELEAVE && g_hover_button == button) {
+        g_hover_button = nullptr;
+        InvalidateRect(button, nullptr, FALSE);
+    } else if (message == WM_NCDESTROY) {
+        if (g_hover_button == button) {
+            g_hover_button = nullptr;
+        }
+        RemoveWindowSubclass(button, button_subclass, subclass_id);
+    }
+    return DefSubclassProc(button, message, wparam, lparam);
+}
+
+void draw_button(const DRAWITEMSTRUCT& item) {
+    const int width = item.rcItem.right - item.rcItem.left;
+    const int height = item.rcItem.bottom - item.rcItem.top;
+    HDC buffer = CreateCompatibleDC(item.hDC);
+    HBITMAP bitmap = buffer == nullptr ? nullptr : CreateCompatibleBitmap(item.hDC, width, height);
+    HDC dc = item.hDC;
+    HGDIOBJ previous_bitmap = nullptr;
+    if (buffer != nullptr && bitmap != nullptr) {
+        dc = buffer;
+        previous_bitmap = SelectObject(buffer, bitmap);
+    }
+    RECT rect = {0, 0, width, height};
+    fill_rect(dc, rect, RGB(12, 19, 30));
+    const bool pressed = (item.itemState & ODS_SELECTED) != 0;
+    const bool hovered = item.hwndItem == g_hover_button;
+    const bool disabled = (item.itemState & ODS_DISABLED) != 0;
+    const COLORREF background = disabled ? RGB(35, 44, 58) :
+                                pressed ? RGB(52, 83, 123) :
+                                hovered ? RGB(55, 78, 111) : RGB(34, 51, 74);
+    HPEN pen = CreatePen(PS_SOLID, 1, hovered ? RGB(105, 163, 222) : RGB(63, 84, 111));
+    HBRUSH brush = CreateSolidBrush(background);
+    HGDIOBJ old_pen = SelectObject(dc, pen);
+    HGDIOBJ old_brush = SelectObject(dc, brush);
+    RoundRect(dc, 0, 0, width, height, 10, 10);
+    SelectObject(dc, old_brush);
+    SelectObject(dc, old_pen);
+    DeleteObject(brush);
+    DeleteObject(pen);
+
+    wchar_t text[80] = {};
+    GetWindowTextW(item.hwndItem, text, 80);
+    draw_text(dc, text, rect, disabled ? RGB(128, 141, 156) : RGB(225, 235, 248),
+              13, FW_SEMIBOLD, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    if ((item.itemState & ODS_FOCUS) != 0 && (item.itemState & ODS_NOFOCUSRECT) == 0) {
+        RECT focus = {5, 5, width - 5, height - 5};
+        DrawFocusRect(dc, &focus);
+    }
+    if (dc == buffer) {
+        BitBlt(item.hDC, item.rcItem.left, item.rcItem.top, width, height, buffer, 0, 0,
+               SRCCOPY);
+        SelectObject(buffer, previous_bitmap);
+    }
+    if (bitmap != nullptr) {
+        DeleteObject(bitmap);
+    }
+    if (buffer != nullptr) {
+        DeleteDC(buffer);
+    }
 }
 
 void create_controls(HWND window) {
@@ -410,18 +561,19 @@ void create_controls(HWND window) {
                                       GetModuleHandleW(nullptr), nullptr);
         SendMessageW(g_tracks[i], TBM_SETRANGE, TRUE, MAKELPARAM(0, 1000));
     }
-    CreateWindowExW(0, L"BUTTON", L"Estimate μ and σ",
-                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 0, 0, 0, 0,
-                    window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kEstimateButton)),
-                    GetModuleHandleW(nullptr), nullptr);
-    CreateWindowExW(0, L"BUTTON", L"Export JSON",
-                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 0, 0, 0, 0,
-                    window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kExportButton)),
-                    GetModuleHandleW(nullptr), nullptr);
-    CreateWindowExW(0, L"BUTTON", L"Reset scale",
-                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 0, 0, 0, 0,
-                    window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kResetScaleButton)),
-                    GetModuleHandleW(nullptr), nullptr);
+    const int button_ids[] = {kEstimateButton, kExportButton, kZoomOutButton,
+                              kZoomInButton, kResetScaleButton};
+    const wchar_t* button_labels[] = {L"Estimate μ and σ", L"Export JSON", L"Zoom −",
+                                      L"Zoom +", L"Reset scale"};
+    for (int i = 0; i < 5; ++i) {
+        HWND button = CreateWindowExW(
+            0, L"BUTTON", button_labels[i], WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+            0, 0, 0, 0, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(button_ids[i])),
+            GetModuleHandleW(nullptr), nullptr);
+        if (button != nullptr && !SetWindowSubclass(button, button_subclass, 1, 0)) {
+            set_status(L"Button hover styling could not be initialized.");
+        }
+    }
     for (int i = 0; i < 4; ++i) {
         sync_control(i);
     }
@@ -490,6 +642,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
     switch (message) {
         case WM_CREATE: {
             g_window = window;
+            g_control_background = CreateSolidBrush(RGB(27, 40, 58));
             INITCOMMONCONTROLSEX controls = {sizeof(controls), ICC_BAR_CLASSES};
             InitCommonControlsEx(&controls);
             create_controls(window);
@@ -500,6 +653,53 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             }
             return 0;
         }
+        case WM_CTLCOLOREDIT:
+        case WM_CTLCOLORSTATIC:
+            if (g_control_background != nullptr) {
+                HDC dc = reinterpret_cast<HDC>(wparam);
+                SetTextColor(dc, RGB(225, 235, 248));
+                SetBkColor(dc, RGB(27, 40, 58));
+                return reinterpret_cast<LRESULT>(g_control_background);
+            }
+            return DefWindowProcW(window, message, wparam, lparam);
+        case WM_DRAWITEM:
+            if (wparam >= kEstimateButton && wparam <= kZoomOutButton) {
+                draw_button(*reinterpret_cast<DRAWITEMSTRUCT*>(lparam));
+                return TRUE;
+            }
+            return DefWindowProcW(window, message, wparam, lparam);
+        case WM_MOUSEWHEEL: {
+            POINT point = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+            ScreenToClient(window, &point);
+            RECT client;
+            GetClientRect(window, &client);
+            if (point.x >= 22 && point.x < client.right - 22 &&
+                point.y >= 200 && point.y < client.bottom - 66) {
+                change_zoom(static_cast<double>(GET_WHEEL_DELTA_WPARAM(wparam)) /
+                            WHEEL_DELTA);
+                return 0;
+            }
+            return DefWindowProcW(window, message, wparam, lparam);
+        }
+        case WM_TIMER:
+            if (wparam == kZoomTimer) {
+                const ULONGLONG now = GetTickCount64();
+                const double elapsed = static_cast<double>(now - g_zoom_last_tick);
+                g_zoom_last_tick = now;
+                const double fraction = 1.0 - std::exp(-elapsed / 90.0);
+                g_zoom = std::exp(std::log(g_zoom) +
+                                  fraction * (std::log(g_zoom_target) - std::log(g_zoom)));
+                g_center_blend += fraction * (1.0 - g_center_blend);
+                if (std::abs(std::log(g_zoom_target / g_zoom)) < 0.001 &&
+                    1.0 - g_center_blend < 0.001) {
+                    g_zoom = g_zoom_target;
+                    g_center_blend = 1.0;
+                    KillTimer(window, kZoomTimer);
+                }
+                InvalidateRect(window, nullptr, FALSE);
+                return 0;
+            }
+            return DefWindowProcW(window, message, wparam, lparam);
         case WM_SIZE:
             if (g_edits[0] != nullptr) {
                 layout_controls(window);
@@ -552,9 +752,15 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                 return 0;
             }
             if (LOWORD(wparam) == kResetScaleButton && HIWORD(wparam) == BN_CLICKED) {
-                update_plot_range(true);
-                InvalidateRect(g_window, nullptr, FALSE);
-                set_status(L"Graph scale reset to the current histogram support.");
+                reset_zoom();
+                return 0;
+            }
+            if (LOWORD(wparam) == kZoomInButton && HIWORD(wparam) == BN_CLICKED) {
+                change_zoom(1.0);
+                return 0;
+            }
+            if (LOWORD(wparam) == kZoomOutButton && HIWORD(wparam) == BN_CLICKED) {
+                change_zoom(-1.0);
                 return 0;
             }
             return 0;
@@ -589,6 +795,11 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         case WM_ERASEBKGND:
             return 1;
         case WM_DESTROY:
+            KillTimer(window, kZoomTimer);
+            if (g_control_background != nullptr) {
+                DeleteObject(g_control_background);
+                g_control_background = nullptr;
+            }
             PostQuitMessage(0);
             return 0;
         default:

@@ -20,6 +20,8 @@ For MinGW-w64 without CMake, from this directory:
 g++ -std=c++17 -O2 -Wall -Wextra -municode -mwindows -Iinclude src\win32_app.cpp src\bell_discretiser.cpp -o bell-discretiser.exe -lcomctl32 -lcomdlg32 -lgdi32 -luser32
 g++ -std=c++17 -O2 -Wall -Wextra -Iinclude tests\core_tests.cpp src\bell_discretiser.cpp -o core-tests.exe
 .\core-tests.exe
+g++ -std=c++17 -O2 -Wall -Wextra -Iinclude tests\win32_zoom_tests.cpp src\bell_discretiser.cpp -o win32-zoom-tests.exe -lcomctl32 -lcomdlg32 -lgdi32 -luser32
+.\win32-zoom-tests.exe
 ```
 
 ## Use
@@ -27,7 +29,8 @@ g++ -std=c++17 -O2 -Wall -Wextra -Iinclude tests\core_tests.cpp src\bell_discret
 - Adjust mean, standard deviation, bin width, and grain size with the sliders or numeric fields; the plots update immediately.
 - **Estimate μ and σ** fits the current quantized histogram and overlays the fitted Gaussian.
 - **Export JSON** saves the source parameters, generated bins, and (if computed) fit.
-- The plots share an x-range centered on zero, with a fixed y-scale. The Gaussian curves are clipped to the first and last visible histogram bin. The x-range expands when needed but does not shrink during interaction; use **Reset scale** to fit the current histogram.
+- Scroll over either graph or use **Zoom +** / **Zoom −** to smoothly zoom both graphs. Zoom scales both axes, keeps y=0 fixed, and centers x on the Gaussian mean. The selected zoom and x-span persist when parameters change; the view follows the mean. Zoom is limited to 10%–3200%.
+- Before zooming, the plots share an x-range centered on zero; it expands when needed but does not shrink during interaction. **Reset scale** clears zoom and fits the current histogram. The Gaussian curves are clipped to the first and last visible histogram bin.
 
 Bins are anchored at integer multiples of the bin width from zero. The display omits zero-grain bins at both ends. For each bin, the grain count is `floor(P(bin) / grainSize)`, where `P(bin)` is its Gaussian probability mass.
 
