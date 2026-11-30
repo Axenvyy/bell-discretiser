@@ -1,0 +1,84 @@
+# Bell Discretiser journal
+
+## 2026-11-30: GUI, engines, and CMake
+
+### Changes made
+
+- Reorganized the Win32 window into clearer parameter, model/export, zoom, and
+  transformation-history sections.
+- Replaced the identity-only action with a rule selector and a separate Run
+  button. The selected rule is used for the iterations; existing history is
+  unchanged until another run.
+- Split Identity into its own engine source file. The engine folder owns the
+  registry and CMake source list; the GUI reads the available rules from the
+  registry. See the [engine guide](engine/README.md) for adding a rule and its
+  histogram contract.
+
+### CMake diagnosis and resolution
+
+The workspace is `math experiments`; the Git repository and main CMake source
+directory are `bell discretiser`. At the time of this diagnosis, `engine` and
+`adapter` were siblings of the app directory. They were later moved into the
+repository so a clone includes all sources; CMake and the build instructions
+were updated to use the new paths.
+
+1. CMake, CTest, and Ninja were not available on the original PATH. Installed
+   CMake 4.4.5 and Ninja 1.13.2 for the current user using Python 3.14's pip.
+   The scripts are under `%USERPROFILE%\AppData\Roaming\Python\Python314\Scripts`.
+2. The existing compiler is MinGW-w64 GCC 15.2.0 at
+   `C:\msys64\mingw64\bin\g++.exe`. Added a machine-local `mingw64` configure,
+   build, and test preset in
+   `CMakeUserPresets.json` in the app directory. It uses
+   Ninja, sets the compiler and build tool paths, adds their directories to
+   PATH, and writes build output to the workspace's `build` directory.
+3. Updated the workspace's `.vscode/settings.json` to point to the app
+   source directory, the installed CMake and CTest executables, and preset
+   mode. The existing MATLAB setting was retained.
+4. CMake configured successfully directly, but VS Code CMake Tools continued
+   reporting `No usable generator found`, including after selecting a kit.
+   Reloading the VS Code window and selecting the **MinGW 64-bit** configure
+   preset allowed CMake Tools to configure and build. Stale extension state
+   was suspected, but the precise cause was not established.
+5. CMake Tools' test command ran successfully but reported missing
+   `DartConfiguration.tcl`. Added `include(CTest)` in the
+   [app CMakeLists.txt](CMakeLists.txt); rerunning the
+   tests generated the configuration and removed that warning.
+
+### Current state and verification
+
+- CMake Tools built all targets successfully with the selected preset.
+- CMake Tools' **CMake: Run Tests** passed all three tests: `bell-core`,
+  `histogram-adapter`, and `bell-win32-zoom`. The rerun after the CTest change
+  did not report the missing configuration warning.
+- Identity is the only production transformation rule currently registered.
+  GUI dispatch was also tested with a test-only second rule. An additional
+  static-library registration test checked that an explicitly registered
+  engine is linked.
+- The preset contains machine-specific paths and is not included in the
+  repository. Workspace VS Code settings are outside the app's Git repository.
+  Preserve or recreate these local files when moving the project; adjust paths
+  if Python, MinGW, or the workspace location changes.
+- After moving `engine` and `adapter` into the repository, CMake Tools
+  rebuilt the project and all three tests passed again. The tracked application
+  executable was updated from that Debug build; it needs the MinGW runtime DLLs
+  available at run time.
+
+### Future use and troubleshooting
+
+- Open the workspace in VS Code, select **CMake: Select Configure Preset**,
+  choose **MinGW 64-bit**, then use **CMake: Build** and **CMake: Run Tests**.
+  Check the **CMake/Build** output for the actual command and error details.
+- If a generator cannot be found, first check the executable paths in the
+  settings and preset, confirm the MinGW and Ninja executables exist, and
+  reload VS Code before selecting the preset again. The preset's PATH also
+  makes MinGW runtime DLLs available during tests.
+- For a direct configure check from the app directory:
+
+  ```powershell
+  & "$env:USERPROFILE\AppData\Roaming\Python\Python314\Scripts\cmake.exe" --preset mingw64
+  ```
+
+- When changing engines, update the registry and
+  [engine CMakeLists.txt](engine/CMakeLists.txt), then rebuild and test. The
+  explicit registry references ensure engine objects in the static library
+  are linked.

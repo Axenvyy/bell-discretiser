@@ -15,6 +15,200 @@ bool close_enough(double a, double b) {
     return std::abs(a - b) < 1e-8;
 }
 
+void test_layout(HWND window) {
+    const int ids[] = {kMeanEdit, kSigmaEdit, kWidthEdit, kGrainEdit,
+                       kMeanTrack, kSigmaTrack, kWidthTrack, kGrainTrack,
+                       kRoundingModeButton, kEstimateButton, kExportButton,
+                       kZoomOutButton, kZoomInButton, kResetScaleButton,
+                       kIterationEdit, kEngineSelect, kRunEngineButton, kViewHistoryButton,
+                       kExportHistoryButton, kIterationTrack};
+    for (int width : {920, 1280}) {
+        SetWindowPos(window, nullptr, 0, 0, width, 680, SWP_NOMOVE | SWP_NOZORDER);
+        RECT client = {};
+        GetClientRect(window, &client);
+        RECT controls[sizeof(ids) / sizeof(ids[0])] = {};
+        for (std::size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); ++i) {
+            HWND control = GetDlgItem(window, ids[i]);
+            require(control != nullptr, "Every layout control should exist.");
+            GetWindowRect(control, &controls[i]);
+            MapWindowPoints(nullptr, window, reinterpret_cast<POINT*>(&controls[i]), 2);
+            require(controls[i].left >= 0 && controls[i].right <= client.right &&
+                        controls[i].top >= 0 && controls[i].bottom < kChartTop &&
+                        controls[i].right > controls[i].left,
+                    "Controls should fit above the charts.");
+            for (std::size_t j = 0; j < i; ++j) {
+                RECT overlap = {};
+                require(!IntersectRect(&overlap, &controls[i], &controls[j]),
+                        "Controls should not overlap.");
+            }
+        }
+        require(client.bottom - 66 - kChartTop > 112,
+                "The charts should retain a usable plot area.");
+    }
+    SetWindowPos(window, nullptr, 0, 0, 1280, 820, SWP_NOMOVE | SWP_NOZORDER);
+}
+
+void test_rounding_mode(HWND window) {
+    require(g_parameters.ceil_first && !g_histogram.bins.empty(),
+            "The default mode should start with ceil.");
+    const auto original = g_histogram.bins;
+    g_fit = bell::estimate_parameters(g_histogram);
+    SendMessageW(window, WM_COMMAND, MAKEWPARAM(kRoundingModeButton, BN_CLICKED), 0);
+    require(!g_parameters.ceil_first && !g_histogram.parameters.ceil_first &&
+                !g_fit.has_value() && g_histogram.bins.size() == original.size(),
+            "The mode button should switch the histogram and clear the old fit.");
+    require(g_histogram.bins[1].grains ==
+                static_cast<std::uint64_t>(std::floor(original[1].probability /
+                                                      g_parameters.grain_size)),
+            "Mode zero should start with floor.");
+    wchar_t text[80] = {};
+    GetWindowTextW(GetDlgItem(window, kRoundingModeButton), text, 80);
+    require(std::wstring(text) == L"Mode 0: floor first",
+            "The mode button should show the selected pattern.");
+    refresh_model();
+    require(!g_parameters.ceil_first && !g_histogram.parameters.ceil_first,
+            "Recalculation should retain the selected mode.");
+    SendMessageW(window, WM_COMMAND, MAKEWPARAM(kRoundingModeButton, BN_CLICKED), 0);
+    require(g_parameters.ceil_first && g_histogram.bins[1].grains == original[1].grains,
+            "The mode button should switch back to ceil first.");
+}
+
+void test_adapter_ui(HWND window) {
+    HWND selector = GetDlgItem(window, kEngineSelect);
+    const auto& options = engine::available_engines();
+    require(!options.empty() &&
+                SendMessageW(selector, CB_GETCOUNT, 0, 0) == static_cast<LRESULT>(options.size()) &&
+                selected_engine(selector) == &options[0] &&
+                std::wstring(selected_engine(selector)->name) == L"Identity",
+            "The selector should default to the available identity rule.");
+    for (std::size_t i = 0; i < options.size(); ++i) {
+        SendMessageW(selector, CB_SETCURSEL, static_cast<WPARAM>(i), 0);
+        const LRESULT length = SendMessageW(selector, CB_GETLBTEXTLEN, static_cast<WPARAM>(i), 0);
+        require(length >= 0, "The registered rule should have a visible name.");
+        std::wstring name(static_cast<std::size_t>(length) + 1, L'\0');
+        SendMessageW(selector, CB_GETLBTEXT, static_cast<WPARAM>(i),
+                     reinterpret_cast<LPARAM>(&name[0]));
+        name.resize(static_cast<std::size_t>(length));
+        require(selected_engine(selector) == &options[i] && name == options[i].name,
+                "The selector should contain each registered engine in order.");
+    }
+    SendMessageW(selector, CB_SETCURSEL, 0, 0);
+    SetWindowTextW(GetDlgItem(window, kIterationEdit), L"2");
+    const bell::Histogram original = g_histogram;
+    SendMessageW(window, WM_COMMAND, MAKEWPARAM(kRunEngineButton, BN_CLICKED), 0);
+    require(g_history.has_value() && g_history->iterations.size() == 3 && !g_show_history &&
+                g_view_iteration == 2,
+            "Running identity should show the last iteration in the normal graphs.");
+    {
+        HDC screen = GetDC(nullptr);
+        HDC first = CreateCompatibleDC(screen);
+        HDC second = CreateCompatibleDC(screen);
+        HBITMAP first_bitmap = CreateCompatibleBitmap(screen, 600, 500);
+        HBITMAP second_bitmap = CreateCompatibleBitmap(screen, 600, 500);
+        ReleaseDC(nullptr, screen);
+        HGDIOBJ first_previous = SelectObject(first, first_bitmap);
+        HGDIOBJ second_previous = SelectObject(second, second_bitmap);
+        g_view_iteration = 0;
+        draw_density_panel(first, {0, 0, 600, 500});
+        draw_histogram_panel(first, {0, 0, 600, 500});
+        g_view_iteration = 1;
+        draw_density_panel(second, {0, 0, 600, 500});
+        draw_histogram_panel(second, {0, 0, 600, 500});
+        bool same = true;
+        for (int y = 0; y < 500 && same; ++y) {
+            for (int x = 0; x < 600; ++x) {
+                if (GetPixel(first, x, y) != GetPixel(second, x, y)) {
+                    same = false;
+                    break;
+                }
+            }
+        }
+        require(same, "Identity iteration 1 should draw exactly like iteration 0.");
+        g_view_iteration = 2;
+        SelectObject(first, first_previous);
+        SelectObject(second, second_previous);
+        DeleteObject(first_bitmap);
+        DeleteObject(second_bitmap);
+        DeleteDC(first);
+        DeleteDC(second);
+    }
+    g_show_history = true;
+    for (const adapter::Iteration& item : g_history->iterations) {
+        require(item.histogram.parameters.mean == original.parameters.mean &&
+                    item.histogram.parameters.sigma == original.parameters.sigma,
+                "Identity history should plot the original Gaussian parameters without drift.");
+    }
+    require(g_histogram.bins.size() == original.bins.size() &&
+                g_histogram.bins[1].grains == original.bins[1].grains,
+            "Running the adapter should leave the source histogram unchanged.");
+    HDC screen = GetDC(nullptr);
+    require(screen != nullptr, "Could not obtain history drawing context.");
+    HDC buffer = CreateCompatibleDC(screen);
+    HBITMAP bitmap = CreateCompatibleBitmap(screen, 500, 500);
+    ReleaseDC(nullptr, screen);
+    require(buffer != nullptr && bitmap != nullptr, "Could not create history drawing buffer.");
+    HGDIOBJ previous = SelectObject(buffer, bitmap);
+    bool mean_drawn = false;
+    bool sigma_drawn = false;
+    draw_history_panel(buffer, {0, 0, 500, 500}, true);
+    for (int y = 70; y < 458; ++y) {
+        mean_drawn = mean_drawn || GetPixel(buffer, 87, y) == RGB(80, 190, 255);
+    }
+    draw_history_panel(buffer, {0, 0, 500, 500}, false);
+    for (int y = 70; y < 458; ++y) {
+        sigma_drawn = sigma_drawn || GetPixel(buffer, 87, y) == RGB(255, 178, 89);
+    }
+    SelectObject(buffer, previous);
+    DeleteObject(bitmap);
+    DeleteDC(buffer);
+    require(mean_drawn && sigma_drawn, "Both parameter history plots should render.");
+    SendMessageW(window, WM_COMMAND, MAKEWPARAM(kViewHistoryButton, BN_CLICKED), 0);
+    require(!g_show_history, "The history view button should restore the graph view.");
+    SendMessageW(window, WM_COMMAND, MAKEWPARAM(kViewHistoryButton, BN_CLICKED), 0);
+    require(g_show_history, "The history view button should reopen the saved history.");
+    SendMessageW(window, WM_COMMAND, MAKEWPARAM(kViewHistoryButton, BN_CLICKED), 0);
+}
+
+class ShiftRule final : public engine::Transformation {
+public:
+    mutable std::size_t calls = 0;
+    engine::Histogram apply(const engine::Histogram& input, std::size_t iteration) const override {
+        require(iteration == calls + 1, "The selected rule should receive each iteration number.");
+        ++calls;
+        engine::Histogram result = input;
+        ++result.first_index;
+        return result;
+    }
+};
+
+void test_engine_selection(HWND window) {
+    HWND selector = GetDlgItem(window, kEngineSelect);
+    ShiftRule shift;
+    const engine::EngineOption option = {L"Test shift", &shift};
+    const LRESULT index = SendMessageW(selector, CB_GETCOUNT, 0, 0);
+    require(add_engine_option(selector, option), "Could not add the test rule.");
+    require(SendMessageW(selector, CB_SETCURSEL, static_cast<WPARAM>(index), 0) == index,
+            "Could not select the test rule.");
+    require(g_history_rule == L"Identity", "Changing selection should not relabel old history.");
+    SetWindowTextW(GetDlgItem(window, kIterationEdit), L"2");
+    SendMessageW(window, WM_COMMAND, MAKEWPARAM(kRunEngineButton, BN_CLICKED), 0);
+    require(shift.calls == 2 && g_history.has_value() && g_history->iterations.size() == 3 &&
+                g_history->iterations.back().histogram.bins.front().index ==
+                    g_histogram.bins.front().index + 2 &&
+                g_history_rule == L"Test shift",
+            "Running should apply the selected rule and retain its resulting history.");
+
+    SetWindowTextW(GetDlgItem(window, kIterationEdit), L"0");
+    SendMessageW(window, WM_COMMAND, MAKEWPARAM(kRunEngineButton, BN_CLICKED), 0);
+    require(shift.calls == 2 && g_history->iterations.size() == 1 &&
+                !IsWindowEnabled(g_iteration_track),
+            "Zero iterations should retain the initial histogram without applying the rule.");
+    SendMessageW(selector, CB_SETCURSEL, static_cast<WPARAM>(-1), 0);
+    require(selected_engine(selector) == nullptr, "A missing selection should not resolve to a rule.");
+    SendMessageW(selector, CB_SETCURSEL, 0, 0);
+    SendMessageW(selector, CB_DELETESTRING, static_cast<WPARAM>(index), 0);
+}
+
 void test_zoom(HWND window) {
     const double original_half_range = g_plot_half_range;
     require(original_half_range > 0.0, "Default histogram should have a positive range.");
@@ -31,6 +225,10 @@ void test_zoom(HWND window) {
     SendMessageW(window, WM_TIMER, kZoomTimer, 0);
     const double zoom = g_zoom;
     const double base_range = g_zoom_base_half_range;
+    SendMessageW(window, WM_COMMAND, MAKEWPARAM(kRoundingModeButton, BN_CLICKED), 0);
+    require(!g_parameters.ceil_first && close_enough(g_zoom, zoom) &&
+                close_enough(g_zoom_base_half_range, base_range),
+            "Changing rounding mode should retain the selected zoom.");
     SendMessageW(g_tracks[0], TBM_SETPOS, TRUE, 750);
     SendMessageW(window, WM_HSCROLL, TB_THUMBTRACK,
                  reinterpret_cast<LPARAM>(g_tracks[0]));
@@ -42,7 +240,7 @@ void test_zoom(HWND window) {
                 close_enough(map_y(0.0, plot_y_max(4.2), {0, 0, 500, 500}), 500),
             "Changing the mean should preserve zoom and keep the view centered on it.");
 
-    POINT point = {200, 300};
+    POINT point = {200, kChartTop + 30};
     ClientToScreen(window, &point);
     const LPARAM position = MAKELPARAM(static_cast<short>(point.x), static_cast<short>(point.y));
     SendMessageW(window, WM_MOUSEWHEEL, MAKEWPARAM(0, WHEEL_DELTA / 2), position);
@@ -126,6 +324,10 @@ int main() {
                                  WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, 0, 0, 1280, 820,
                                  nullptr, nullptr, window_class.hInstance, nullptr);
         require(window != nullptr, "Could not create test window.");
+        test_layout(window);
+        test_rounding_mode(window);
+        test_adapter_ui(window);
+        test_engine_selection(window);
         test_zoom(window);
         test_clipping();
         DestroyWindow(window);

@@ -15,6 +15,7 @@ struct Parameters {
     double bin_width = 0.25;
     double grain_size = 0.01;
     double bin_origin = 0.0;
+    bool ceil_first = true;
 };
 
 struct Bin {
@@ -39,6 +40,7 @@ struct FitResult {
 
 double normal_density(double x, double mean, double sigma);
 double bin_probability(double lower, double upper, double mean, double sigma);
+// Floor-based count used to determine the finite histogram support.
 std::uint64_t bin_grains(double lower, double upper, const Parameters& parameters);
 Histogram discretise(const Parameters& parameters);
 FitResult estimate_parameters(const Histogram& histogram);

@@ -27,24 +27,29 @@ double cdf(double x, double mean, double sigma) {
     return 0.5 * std::erfc(-(x - mean) / (sigma * std::sqrt(2.0)));
 }
 
+std::uint64_t grain_count(double probability, double grain_size, bool round_up) {
+    const double ratio = probability / grain_size;
+    const double count = round_up ? std::ceil(ratio) : std::floor(ratio);
+    if (!std::isfinite(count) || count >= std::ldexp(1.0, 64)) {
+        throw std::overflow_error("The grain count for a bin exceeds the supported range.");
+    }
+    return count > 0.0 ? static_cast<std::uint64_t>(count) : 0;
+}
+
 Bin make_bin(std::int64_t index, const Parameters& parameters) {
     const double lower = parameters.bin_origin +
                          static_cast<double>(index) * parameters.bin_width;
     const double upper = lower + parameters.bin_width;
     const double probability =
         bin_probability(lower, upper, parameters.mean, parameters.sigma);
-    const double count = std::floor(probability / parameters.grain_size);
-    if (!std::isfinite(count) || count > static_cast<double>(
-                                             std::numeric_limits<std::uint64_t>::max())) {
-        throw std::overflow_error("The grain count for a bin exceeds the supported range.");
-    }
-    return {index, lower, upper, count > 0.0 ? static_cast<std::uint64_t>(count) : 0,
+    return {index, lower, upper, grain_count(probability, parameters.grain_size, false),
             probability};
 }
 
 struct Sample {
     std::int64_t index;
     std::uint64_t grains;
+    bool round_up;
 };
 
 double objective(double mean, double log_sigma, double width, double grain, double origin,
@@ -58,7 +63,11 @@ double objective(double mean, double log_sigma, double width, double grain, doub
     for (const Sample& sample : samples) {
         const double lower = origin + static_cast<double>(sample.index) * width;
         const double probability = bin_probability(lower, lower + width, mean, sigma);
-        const double midpoint_mass = (static_cast<double>(sample.grains) + 0.5) * grain;
+        const double midpoint_grains = sample.round_up
+            ? (sample.grains == 0 ? 0.0
+                                  : std::max(1.0, static_cast<double>(sample.grains) - 0.5))
+            : static_cast<double>(sample.grains) + 0.5;
+        const double midpoint_mass = midpoint_grains * grain;
         const double residual = (probability - midpoint_mass) / grain;
         sum += residual * residual;
     }
@@ -102,11 +111,7 @@ double bin_probability(double lower, double upper, double mean, double sigma) {
 std::uint64_t bin_grains(double lower, double upper, const Parameters& parameters) {
     validate_parameters(parameters);
     const double probability = bin_probability(lower, upper, parameters.mean, parameters.sigma);
-    const double count = std::floor(probability / parameters.grain_size);
-    if (!std::isfinite(count) || count >= std::ldexp(1.0, 64)) {
-        throw std::overflow_error("The grain count for a bin exceeds the supported range.");
-    }
-    return count > 0.0 ? static_cast<std::uint64_t>(count) : 0;
+    return grain_count(probability, parameters.grain_size, false);
 }
 
 Histogram discretise(const Parameters& parameters) {
@@ -154,6 +159,17 @@ Histogram discretise(const Parameters& parameters) {
         }
         const Bin candidate = make_bin(index + 1, parameters);
         if (candidate.grains == 0) {
+            if (bins.front().index == std::numeric_limits<std::int64_t>::min()) {
+                throw std::overflow_error("The histogram has no representable left boundary bin.");
+            }
+            for (std::size_t i = 0; i < bins.size(); ++i) {
+                const bool round_up = (i % 2 == 0) == parameters.ceil_first;
+                if (round_up) {
+                    bins[i].grains = grain_count(bins[i].probability, parameters.grain_size, true);
+                }
+            }
+            bins.insert(bins.begin(), make_bin(bins.front().index - 1, parameters));
+            bins.push_back(candidate);
             return {parameters, std::move(bins)};
         }
         if (bins.size() == kMaximumSupportBins) {
@@ -168,8 +184,10 @@ Histogram discretise(const Parameters& parameters) {
 FitResult estimate_parameters(const Histogram& histogram) {
     const Parameters& parameters = histogram.parameters;
     validate_parameters(parameters);
-    if (histogram.bins.empty()) {
-        throw std::invalid_argument("Cannot estimate parameters from an empty histogram.");
+    if (histogram.bins.size() < 3 || histogram.bins.front().grains != 0 ||
+        histogram.bins.back().grains != 0 || histogram.bins[1].grains == 0 ||
+        histogram.bins[histogram.bins.size() - 2].grains == 0) {
+        throw std::invalid_argument("A histogram must have nonzero bins between two zero boundary bins.");
     }
 
     std::vector<Sample> samples;
@@ -177,30 +195,24 @@ FitResult estimate_parameters(const Histogram& histogram) {
     double weight_sum = 0.0;
     double weighted_center_sum = 0.0;
     std::int64_t previous_index = histogram.bins.front().index;
-    bool first_bin = true;
-    for (const Bin& bin : histogram.bins) {
-        if (bin.grains == 0 ||
-            (!first_bin &&
+    for (std::size_t i = 0; i < histogram.bins.size(); ++i) {
+        const Bin& bin = histogram.bins[i];
+        const bool boundary = i == 0 || i + 1 == histogram.bins.size();
+        if (i != 0 &&
              (previous_index == std::numeric_limits<std::int64_t>::max() ||
-              bin.index != previous_index + 1))) {
-            throw std::invalid_argument("Histogram bins must be nonzero and have consecutive indices.");
+              bin.index != previous_index + 1)) {
+            throw std::invalid_argument("Histogram bin indices must be consecutive.");
         }
-        first_bin = false;
-        samples.push_back({bin.index, bin.grains});
-        const double weight = static_cast<double>(bin.grains);
-        const double center = parameters.bin_origin +
-                              (static_cast<double>(bin.index) + 0.5) * parameters.bin_width;
-        weight_sum += weight;
-        weighted_center_sum += weight * center;
+        const bool round_up = !boundary && ((i - 1) % 2 == 0) == parameters.ceil_first;
+        samples.push_back({bin.index, bin.grains, round_up});
+        if (!boundary) {
+            const double weight = static_cast<double>(bin.grains);
+            const double center = parameters.bin_origin +
+                                  (static_cast<double>(bin.index) + 0.5) * parameters.bin_width;
+            weight_sum += weight;
+            weighted_center_sum += weight * center;
+        }
         previous_index = bin.index;
-    }
-    const std::int64_t first_index = histogram.bins.front().index;
-    const std::int64_t last_index = histogram.bins.back().index;
-    if (first_index != std::numeric_limits<std::int64_t>::min()) {
-        samples.insert(samples.begin(), {first_index - 1, 0});
-    }
-    if (last_index != std::numeric_limits<std::int64_t>::max()) {
-        samples.push_back({last_index + 1, 0});
     }
 
     const double initial_mean = weighted_center_sum / weight_sum;
@@ -294,14 +306,15 @@ FitResult estimate_parameters(const Histogram& histogram) {
 std::string to_json(const Histogram& histogram, const std::optional<FitResult>& fit) {
     std::ostringstream output;
     output << std::setprecision(17);
-    output << "{\n  \"schemaVersion\": 1,\n"
+    output << "{\n  \"schemaVersion\": 3,\n"
            << "  \"model\": \"normal-gaussian-grain-histogram\",\n"
            << "  \"parameters\": {\n"
            << "    \"mean\": " << histogram.parameters.mean << ",\n"
            << "    \"sigma\": " << histogram.parameters.sigma << ",\n"
            << "    \"binWidth\": " << histogram.parameters.bin_width << ",\n"
            << "    \"grainSize\": " << histogram.parameters.grain_size << ",\n"
-           << "    \"binOrigin\": " << histogram.parameters.bin_origin << "\n"
+           << "    \"binOrigin\": " << histogram.parameters.bin_origin << ",\n"
+           << "    \"ceilFirst\": " << (histogram.parameters.ceil_first ? "true" : "false") << "\n"
            << "  },\n  \"bins\": [";
     for (std::size_t i = 0; i < histogram.bins.size(); ++i) {
         const Bin& bin = histogram.bins[i];

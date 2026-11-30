@@ -6,6 +6,15 @@ An interactive Windows desktop tool and reusable C++17 library for converting a 
 
 Requirements: Windows and a C++17 compiler. The graphical app uses only the Win32 API and Windows common controls, so no additional UI framework is needed.
 
+In VS Code, select a configure preset or compiler kit in CMake Tools, then use
+**CMake: Build** and **CMake: Run Tests**. The local `mingw64` user preset
+described in the [journal](journal.md) is specific to the original machine and
+is not included in the repository.
+
+The tracked `bell-discretiser.exe` is a MinGW Debug build. It requires the MinGW
+runtime DLLs (including `libgcc_s_seh-1.dll` and `libstdc++-6.dll`) to be
+available when it runs, for example through PATH.
+
 With CMake:
 
 ```powershell
@@ -17,18 +26,21 @@ ctest --test-dir build -C Release --output-on-failure
 For MinGW-w64 without CMake, from this directory:
 
 ```powershell
-g++ -std=c++17 -O2 -Wall -Wextra -municode -mwindows -Iinclude src\win32_app.cpp src\bell_discretiser.cpp -o bell-discretiser.exe -lcomctl32 -lcomdlg32 -lgdi32 -luser32
+$engineSources = @(Get-ChildItem engine\src -Filter *.cpp | ForEach-Object { $_.FullName })
+g++ -std=c++17 -O2 -Wall -Wextra -municode -mwindows -Iinclude -Iadapter\include -Iengine\include src\win32_app.cpp src\bell_discretiser.cpp adapter\src\histogram_adapter.cpp $engineSources -o bell-discretiser.exe -lcomctl32 -lcomdlg32 -lgdi32 -luser32
 g++ -std=c++17 -O2 -Wall -Wextra -Iinclude tests\core_tests.cpp src\bell_discretiser.cpp -o core-tests.exe
 .\core-tests.exe
-g++ -std=c++17 -O2 -Wall -Wextra -Iinclude tests\win32_zoom_tests.cpp src\bell_discretiser.cpp -o win32-zoom-tests.exe -lcomctl32 -lcomdlg32 -lgdi32 -luser32
+g++ -std=c++17 -O2 -Wall -Wextra -Iinclude -Iadapter\include -Iengine\include tests\win32_zoom_tests.cpp src\bell_discretiser.cpp adapter\src\histogram_adapter.cpp $engineSources -o win32-zoom-tests.exe -lcomctl32 -lcomdlg32 -lgdi32 -luser32
 .\win32-zoom-tests.exe
 ```
 
 ## Use
 
+- The parameter controls are grouped at the top. Model and export actions, graph zoom, and transformation-history controls are grouped below them.
 - Adjust mean, standard deviation, bin width, and grain size with the sliders or numeric fields; the plots update immediately.
 - **Estimate μ and σ** fits the current quantized histogram and overlays the fitted Gaussian.
 - **Export JSON** saves the source parameters, generated bins, and (if computed) fit.
+- Select a transformation rule, enter an iteration count, and select **Run**. Explore the result with the iteration slider, **View history**, or **Export history**. Identity is currently the only available rule; changing the selection does not change existing history until a new run.
 - Scroll over either graph or use **Zoom +** / **Zoom −** to smoothly zoom both graphs. Zoom scales both axes, keeps y=0 fixed, and centers x on the Gaussian mean. The selected zoom and x-span persist when parameters change; the view follows the mean. Zoom is limited to 10%–3200%.
 - Before zooming, the plots share an x-range centered on zero; it expands when needed but does not shrink during interaction. **Reset scale** clears zoom and fits the current histogram. The Gaussian curves are clipped to the first and last visible histogram bin.
 
@@ -37,6 +49,8 @@ Bins are anchored at integer multiples of the bin width from zero. The display o
 ## Library API
 
 Include `bell_discretiser.h` and link `bell_discretiser.cpp` (or the CMake library). The `bell::Parameters`, `bell::discretise`, `bell::estimate_parameters`, and `bell::to_json` APIs support use from other C++ programs. The bin origin is exposed in the API and defaults to zero.
+
+For adding transformation rules, see the [engine guide](engine/README.md).
 
 ## Interchange format
 
