@@ -82,3 +82,11 @@ were updated to use the new paths.
   [engine CMakeLists.txt](engine/CMakeLists.txt), then rebuild and test. The
   explicit registry references ensure engine objects in the static library
   are linked.
+
+## 2026-12-09: Kernel convolution engine, GUI integration, launcher
+
+- Added `engine/src/kernel_convolution.cpp` (`engine::KernelConvolution`) plus six preset rules and a "Custom kernel..." dropdown entry with a kernel text box. The window's minimum width rose from 920 to 1040 to fit the wider rule row.
+- The engine works at grain size <= 1e-12; the first iteration re-grids the coarse input, so its fit jumps once.
+- `engine` now links `bell_discretiser` (it uses the fit and discretiser).
+- `applications/run_bell_discretiser.ps1` (in the repo) configures with Ninja into `build/`, builds, optionally tests (`-Test`), and launches. The earlier launcher outside the repo no longer exists.
+- Verified: all three CTest tests pass, and the script ran from another directory and started a responsive app. Not yet committed; the tracked `bell-discretiser.exe` is stale.

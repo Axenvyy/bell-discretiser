@@ -16,7 +16,7 @@ target_link_libraries(histogram_adapter PUBLIC bell_discretiser histogram_engine
 
 if(WIN32)
     add_executable(bell-discretiser WIN32 src/win32_app.cpp)
-    target_link_libraries(bell-discretiser PRIVATE histogram_adapter comctl32 comdlg32 gdi32 user32)
+    target_link_libraries(bell-discretiser PRIVATE histogram_adapter comctl32 comdlg32 gdiplus gdi32 user32)
     if(MINGW)
         target_link_options(bell-discretiser PRIVATE -municode)
     endif()
@@ -34,6 +34,6 @@ add_test(NAME histogram-adapter COMMAND adapter_tests)
 
 if(WIN32)
     add_executable(win32_zoom_tests tests/win32_zoom_tests.cpp)
-    target_link_libraries(win32_zoom_tests PRIVATE histogram_adapter comctl32 comdlg32 gdi32 user32)
+    target_link_libraries(win32_zoom_tests PRIVATE histogram_adapter comctl32 comdlg32 gdiplus gdi32 user32)
     add_test(NAME bell-win32-zoom COMMAND win32_zoom_tests)
 endif()

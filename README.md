@@ -4,12 +4,28 @@ An interactive Windows desktop tool and reusable C++17 library for converting a 
 
 ## Build
 
-Requirements: Windows and a C++17 compiler. The graphical app uses only the Win32 API and Windows common controls, so no additional UI framework is needed.
+Requirements: Windows 10 version 1607 or later and a C++17 compiler. The graphical app uses the Win32 API,
+Windows common controls, and GDI+, so no additional UI framework is needed.
 
 In VS Code, select a configure preset or compiler kit in CMake Tools, then use
 **CMake: Build** and **CMake: Run Tests**. The local `mingw64` user preset
 described in the [journal](journal.md) is specific to the original machine and
 is not included in the repository.
+
+The simplest way to build and run is the launcher script, which works from any
+directory:
+
+```powershell
+.\applications\run_bell_discretiser.ps1            # configure, build, launch
+.\applications\run_bell_discretiser.ps1 -Test      # also run CTest first
+.\applications\run_bell_discretiser.ps1 -Config Release -Clean -NoRun
+```
+
+It locates CMake, Ninja, and the MinGW `g++` (on PATH, in the user Python
+`Scripts` folder, or under `C:\msys64\mingw64\bin`), configures with the Ninja
+generator into `build\` in this folder, builds, and starts `bell-discretiser.exe`
+with the MinGW runtime directory on its PATH. Options: `-Config Debug|Release`,
+`-Clean`, `-Test`, `-NoRun`.
 
 The tracked `bell-discretiser.exe` is a MinGW Debug build. It requires the MinGW
 runtime DLLs (including `libgcc_s_seh-1.dll` and `libstdc++-6.dll`) to be
@@ -27,10 +43,10 @@ For MinGW-w64 without CMake, from this directory:
 
 ```powershell
 $engineSources = @(Get-ChildItem engine\src -Filter *.cpp | ForEach-Object { $_.FullName })
-g++ -std=c++17 -O2 -Wall -Wextra -municode -mwindows -Iinclude -Iadapter\include -Iengine\include src\win32_app.cpp src\bell_discretiser.cpp adapter\src\histogram_adapter.cpp $engineSources -o bell-discretiser.exe -lcomctl32 -lcomdlg32 -lgdi32 -luser32
+g++ -std=c++17 -O2 -Wall -Wextra -municode -mwindows -Iinclude -Iadapter\include -Iengine\include src\win32_app.cpp src\bell_discretiser.cpp adapter\src\histogram_adapter.cpp $engineSources -o bell-discretiser.exe -lcomctl32 -lcomdlg32 -lgdiplus -lgdi32 -luser32
 g++ -std=c++17 -O2 -Wall -Wextra -Iinclude tests\core_tests.cpp src\bell_discretiser.cpp -o core-tests.exe
 .\core-tests.exe
-g++ -std=c++17 -O2 -Wall -Wextra -Iinclude -Iadapter\include -Iengine\include tests\win32_zoom_tests.cpp src\bell_discretiser.cpp adapter\src\histogram_adapter.cpp $engineSources -o win32-zoom-tests.exe -lcomctl32 -lcomdlg32 -lgdi32 -luser32
+g++ -std=c++17 -O2 -Wall -Wextra -Iinclude -Iadapter\include -Iengine\include tests\win32_zoom_tests.cpp src\bell_discretiser.cpp adapter\src\histogram_adapter.cpp $engineSources -o win32-zoom-tests.exe -lcomctl32 -lcomdlg32 -lgdiplus -lgdi32 -luser32
 .\win32-zoom-tests.exe
 ```
 
@@ -40,8 +56,12 @@ g++ -std=c++17 -O2 -Wall -Wextra -Iinclude -Iadapter\include -Iengine\include te
 - Adjust mean, standard deviation, bin width, and grain size with the sliders or numeric fields; the plots update immediately.
 - **Estimate μ and σ** fits the current quantized histogram and overlays the fitted Gaussian.
 - **Export JSON** saves the source parameters, generated bins, and (if computed) fit.
-- Select a transformation rule, enter an iteration count, and select **Run**. Explore the result with the iteration slider, **View history**, or **Export history**. Identity is currently the only available rule; changing the selection does not change existing history until a new run.
+- Select a transformation rule, enter an iteration count, and select **Run**. Explore the result with the iteration slider, **View history**, or **Export history**. Changing the selection does not change existing history until a new run.
+- Rules: **Identity**; several **Convolve [...]** presets that convolve the histogram with a sum-normalised odd-length kernel, refit the bell curve, and rebuild the histogram at a grain size of at most 1e-12 so tiny parameter changes register (the "small step" and "tiny step" presets change the curve very slowly); and **Custom kernel...**, which enables the kernel box so you can type an odd-length list of non-negative integers with a positive sum, such as `1 2 1` or `[1, 4, 6, 4, 1]`. The first iteration of a convolution rule re-grids the coarse input, so its fit can jump once. See [engine/README.md](engine/README.md).
 - Scroll over either graph or use **Zoom +** / **Zoom −** to smoothly zoom both graphs. Zoom scales both axes, keeps y=0 fixed, and centers x on the Gaussian mean. The selected zoom and x-span persist when parameters change; the view follows the mean. Zoom is limited to 10%–3200%.
+- Graph lines are antialiased and the window scales for display DPI. On Windows
+  10 version 1703 and later, it also rescales when moved between monitors;
+  earlier supported versions use system DPI scaling.
 - Before zooming, the plots share an x-range centered on zero; it expands when needed but does not shrink during interaction. **Reset scale** clears zoom and fits the current histogram. The Gaussian curves are clipped to the first and last visible histogram bin.
 
 Bins are anchored at integer multiples of the bin width from zero. The display omits zero-grain bins at both ends. For each bin, the grain count is `floor(P(bin) / grainSize)`, where `P(bin)` is its Gaussian probability mass.

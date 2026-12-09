@@ -85,3 +85,20 @@ transformation. Prefer integer arithmetic for grain counts, check for overflow,
 and report invalid inputs or numerical failures with exceptions rather than
 silently returning an invalid histogram. See `src/identity.cpp` for the
 existing no-op engine and `../adapter/README.md` for iteration and fit behavior.
+
+## Kernel convolution engine
+
+`src/kernel_convolution.cpp` provides `engine::KernelConvolution`, built from an
+odd-length vector of non-negative integers with a positive sum, for example
+`KernelConvolution({1, 2, 1})`. Each iteration it convolves the histogram with
+the kernel divided by its sum, refits the bell curve, and rebuilds the histogram
+from that fit on the same grid. The output feeds the next iteration. It works at
+a grain size of at most 1e-12 (the input's grain size if already finer), so very
+small parameter changes are resolved; the first iteration therefore re-grids a
+coarse input, and its fit can jump once. Presets are registered by
+`append_kernel_convolution_engines`; to add one, extend the arrays in that
+function, or construct `KernelConvolution` with any kernel and register it the
+same way as in step 2 above. Presets labelled "step" use a dominant centre weight
+so each iteration changes the curve by a very small amount. The GUI's
+"Custom kernel..." entry builds a `KernelConvolution` at run time from the kernel
+box, so a one-off kernel needs no code change.

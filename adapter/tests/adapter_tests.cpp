@@ -185,6 +185,53 @@ void test_interior_zero() {
             "Interior zero counts must be preserved and fitted approximately.");
 }
 
+void test_kernel_convolution() {
+    const bell::Histogram initial = bell::discretise({});
+    const double bin_width = initial.parameters.bin_width;
+    const engine::KernelConvolution smooth({1, 2, 1});
+    const adapter::History history = adapter::run(initial, smooth, 20);
+    // Iteration 1 inherits the tail truncation of the coarse input grain, so compare from 2 on.
+    double previous = history.iterations[2].histogram.parameters.sigma;
+    double last_growth = 0.0;
+    for (std::size_t i = 3; i < history.iterations.size(); ++i) {
+        const double sigma = history.iterations[i].histogram.parameters.sigma;
+        require(sigma > previous, "Kernel convolution must widen the curve every iteration.");
+        const double growth = sigma * sigma - previous * previous;
+        if (i == 3) {
+            last_growth = growth;
+            require(std::abs(growth - 0.5 * bin_width * bin_width) < 1e-3,
+                    "Variance must grow by about the kernel variance.");
+        }
+        require(std::abs(growth - last_growth) < 2e-5, "Parameter changes must be steady.");
+        last_growth = growth;
+        previous = sigma;
+    }
+    require(history.iterations.back().histogram.parameters.grain_size <= 1e-12,
+            "The engine must refine the grain size.");
+
+    const engine::KernelConvolution tiny({1, 100000, 1});
+    const adapter::History steps = adapter::run(initial, tiny, 6);
+    // Iteration 1 re-grids the coarse input at the fine grain, so measure steps after that.
+    double before = steps.iterations[1].histogram.parameters.sigma;
+    for (std::size_t i = 2; i < steps.iterations.size(); ++i) {
+        const double sigma = steps.iterations[i].histogram.parameters.sigma;
+        const double delta = sigma - before;
+        require(delta > 0.0 && delta < 1e-6, "A tiny kernel must give a tiny positive change.");
+        before = sigma;
+    }
+
+    bool rejected = true;
+    for (const std::vector<std::int64_t>& bad :
+         {std::vector<std::int64_t>{}, {1, 1}, {1, -1, 1}, {0, 0, 0}}) {
+        try {
+            const engine::KernelConvolution invalid(bad);
+            rejected = false;
+        } catch (const std::invalid_argument&) {
+        }
+    }
+    require(rejected, "Even, empty, negative and zero-sum kernels must be rejected.");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -200,6 +247,7 @@ int main(int argc, char** argv) {
         test_dynamic_engine();
         test_invalid_output();
         test_interior_zero();
+        test_kernel_convolution();
         std::cout << "Adapter tests passed.\n";
         return EXIT_SUCCESS;
     } catch (const std::exception& error) {

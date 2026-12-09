@@ -27,6 +27,19 @@ public:
     Histogram apply(const Histogram& input, std::size_t iteration) const override;
 };
 
+// Convolves the histogram with a centred, sum-normalised, odd-length non-negative integer
+// kernel, refits the bell curve, and rebuilds the histogram from the fit at a grain size no
+// coarser than 1e-12 (the input's own grain size if it is already finer).
+class KernelConvolution final : public Transformation {
+public:
+    explicit KernelConvolution(std::vector<std::int64_t> kernel);
+    Histogram apply(const Histogram& input, std::size_t iteration) const override;
+
+private:
+    std::vector<std::int64_t> kernel_;
+    std::int64_t sum_ = 0;
+};
+
 struct EngineOption {
     const wchar_t* name;
     const Transformation* transformation;

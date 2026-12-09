@@ -4,6 +4,9 @@
 #ifndef _UNICODE
 #define _UNICODE
 #endif
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
 
 #include "bell_discretiser.h"
 #include "histogram_adapter.h"
@@ -12,10 +15,12 @@
 #include <windowsx.h>
 #include <commctrl.h>
 #include <commdlg.h>
+#include <gdiplus.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cwchar>
+#include <cerrno>
 #include <fstream>
 #include <iomanip>
 #include <optional>
@@ -23,6 +28,7 @@
 #include <sstream>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace {
 
@@ -32,6 +38,7 @@ constexpr int kWidthEdit = 102;
 constexpr int kGrainEdit = 103;
 constexpr int kIterationEdit = 104;
 constexpr int kEngineSelect = 105;
+constexpr int kKernelEdit = 106;
 constexpr int kMeanTrack = 200;
 constexpr int kSigmaTrack = 201;
 constexpr int kWidthTrack = 202;
@@ -51,6 +58,7 @@ constexpr UINT_PTR kZoomTimer = 1;
 constexpr double kZoomStep = 1.2;
 constexpr double kMinZoom = 0.1;
 constexpr double kMaxZoom = 32.0;
+constexpr UINT kDefaultDpi = 96;
 
 struct Range {
     double minimum;
@@ -112,6 +120,35 @@ ULONGLONG g_zoom_last_tick = 0;
 HWND g_hover_button = nullptr;
 HBRUSH g_control_background = nullptr;
 HFONT g_control_font = nullptr;
+UINT g_dpi = kDefaultDpi;
+
+int scale_for_dpi(int value) {
+    return MulDiv(value, static_cast<int>(g_dpi), static_cast<int>(kDefaultDpi));
+}
+
+int unscale_for_dpi(int value) {
+    return MulDiv(value, static_cast<int>(kDefaultDpi), static_cast<int>(g_dpi));
+}
+
+class GdiPlusSession {
+public:
+    GdiPlusSession() {
+        Gdiplus::GdiplusStartupInput input;
+        status_ = Gdiplus::GdiplusStartup(&token_, &input, nullptr);
+    }
+
+    ~GdiPlusSession() {
+        if (status_ == Gdiplus::Ok) {
+            Gdiplus::GdiplusShutdown(token_);
+        }
+    }
+
+    Gdiplus::Status status() const { return status_; }
+
+private:
+    ULONG_PTR token_ = 0;
+    Gdiplus::Status status_ = Gdiplus::GenericError;
+};
 
 std::wstring format_number(double value) {
     std::wostringstream text;
@@ -338,25 +375,77 @@ double plot_y_max(double unzoomed_max) {
     return unzoomed_max / g_zoom;
 }
 
+int density_sample_count(const RECT& plot, double axis_min, double axis_max,
+                         double curve_min, double curve_max) {
+    const double visible_width = std::max(0L, plot.right - plot.left) *
+        (curve_max - curve_min) / (axis_max - axis_min) *
+        static_cast<double>(g_dpi) / kDefaultDpi;
+    return static_cast<int>(std::ceil(std::clamp(visible_width * 2.0, 1.0, 32768.0)));
+}
+
+void draw_smooth_lines(HDC dc, const RECT& plot, const std::vector<Gdiplus::PointF>& points,
+                       COLORREF color, int pen_width) {
+    if (points.empty()) {
+        return;
+    }
+    const int saved = SaveDC(dc);
+    if (saved == 0) {
+        OutputDebugStringW(L"Could not save the graph drawing context.\n");
+        return;
+    }
+    SetMapMode(dc, MM_TEXT);
+    {
+        Gdiplus::Graphics graphics(dc);
+        const Gdiplus::REAL scale = static_cast<Gdiplus::REAL>(g_dpi) / kDefaultDpi;
+        Gdiplus::Pen pen(Gdiplus::Color(GetRValue(color), GetGValue(color), GetBValue(color)),
+                         static_cast<Gdiplus::REAL>(pen_width));
+        Gdiplus::Status status = graphics.GetLastStatus();
+        if (status == Gdiplus::Ok) status = pen.GetLastStatus();
+        if (status == Gdiplus::Ok) status = graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        if (status == Gdiplus::Ok) status = graphics.ScaleTransform(scale, scale);
+        if (status == Gdiplus::Ok) {
+            status = graphics.SetClip(Gdiplus::RectF(
+                static_cast<Gdiplus::REAL>(plot.left), static_cast<Gdiplus::REAL>(plot.top),
+                static_cast<Gdiplus::REAL>(plot.right - plot.left),
+                static_cast<Gdiplus::REAL>(plot.bottom - plot.top)));
+        }
+        if (status == Gdiplus::Ok) {
+            if (points.size() == 1) {
+                Gdiplus::SolidBrush brush(
+                    Gdiplus::Color(GetRValue(color), GetGValue(color), GetBValue(color)));
+                status = brush.GetLastStatus();
+                if (status == Gdiplus::Ok) {
+                    const Gdiplus::REAL size = static_cast<Gdiplus::REAL>(pen_width);
+                    status = graphics.FillEllipse(&brush, points[0].X - size / 2,
+                                                  points[0].Y - size / 2, size, size);
+                }
+            } else {
+                status = graphics.DrawLines(&pen, points.data(), static_cast<INT>(points.size()));
+            }
+        }
+        if (status != Gdiplus::Ok) {
+            OutputDebugStringW(L"GDI+ could not render the graph line.\n");
+        }
+    }
+    RestoreDC(dc, saved);
+}
+
 void draw_density_curve(HDC dc, const RECT& plot, double axis_min, double axis_max,
                         double curve_min, double curve_max, double y_max, double mean,
                         double sigma, COLORREF color, int pen_width) {
-    HPEN pen = CreatePen(PS_SOLID, pen_width, color);
-    HGDIOBJ previous = SelectObject(dc, pen);
-    constexpr int kSamples = 300;
-    for (int i = 0; i <= kSamples; ++i) {
-        const double x = curve_min + (curve_max - curve_min) * i / kSamples;
-        const int px = map_x(x, axis_min, axis_max, plot);
+    const int samples = density_sample_count(plot, axis_min, axis_max, curve_min, curve_max);
+    std::vector<Gdiplus::PointF> points;
+    points.reserve(static_cast<std::size_t>(samples) + 1);
+    for (int i = 0; i <= samples; ++i) {
+        const double x = curve_min + (curve_max - curve_min) * i / samples;
         const double density = bell::normal_density(x, mean, sigma);
-        const int py = map_y(std::min(density, y_max * 1024.0), y_max, plot);
-        if (i == 0) {
-            MoveToEx(dc, px, py, nullptr);
-        } else {
-            LineTo(dc, px, py);
-        }
+        const double px = plot.left + (x - axis_min) / (axis_max - axis_min) *
+                                        (plot.right - plot.left);
+        const double py = plot.bottom - std::min(density, y_max * 1024.0) / y_max *
+                                         (plot.bottom - plot.top);
+        points.emplace_back(static_cast<Gdiplus::REAL>(px), static_cast<Gdiplus::REAL>(py));
     }
-    SelectObject(dc, previous);
-    DeleteObject(pen);
+    draw_smooth_lines(dc, plot, points, color, pen_width);
 }
 
 void draw_density_panel(HDC dc, RECT panel) {
@@ -488,26 +577,19 @@ void draw_history_panel(HDC dc, RECT panel, bool show_mean) {
               RGB(145, 161, 181), 11, FW_NORMAL, DT_RIGHT | DT_VCENTER);
 
     const COLORREF color = show_mean ? RGB(80, 190, 255) : RGB(255, 178, 89);
-    HPEN pen = CreatePen(PS_SOLID, 2, color);
-    HGDIOBJ previous = SelectObject(dc, pen);
+    std::vector<Gdiplus::PointF> points;
+    points.reserve(iterations.size());
     const std::size_t last_index = iterations.size() - 1;
     for (std::size_t i = 0; i < iterations.size(); ++i) {
         const double value = show_mean ? iterations[i].histogram.parameters.mean
                                        : iterations[i].histogram.parameters.sigma;
-        const int x = last_index == 0 ? plot.left
-            : plot.left + static_cast<int>((plot.right - plot.left) *
-                                           static_cast<double>(i) / last_index);
-        const int y = plot.bottom - static_cast<int>((plot.bottom - plot.top) *
-                                                      (value - minimum) / (maximum - minimum));
-        if (i == 0) {
-            MoveToEx(dc, x, y, nullptr);
-            SetPixel(dc, x, y, color);
-        } else {
-            LineTo(dc, x, y);
-        }
+        const double x = last_index == 0 ? plot.left
+            : plot.left + (plot.right - plot.left) * static_cast<double>(i) / last_index;
+        const double y = plot.bottom - (plot.bottom - plot.top) *
+                                       (value - minimum) / (maximum - minimum);
+        points.emplace_back(static_cast<Gdiplus::REAL>(x), static_cast<Gdiplus::REAL>(y));
     }
-    SelectObject(dc, previous);
-    DeleteObject(pen);
+    draw_smooth_lines(dc, plot, points, color, 2);
 }
 
 void draw_window(HDC dc, RECT client) {
@@ -542,7 +624,7 @@ void draw_window(HDC dc, RECT client) {
               FW_SEMIBOLD);
     draw_text(dc, L"Rule", {180, 258, 211, 284}, RGB(194, 207, 223), 13,
               FW_SEMIBOLD);
-    draw_text(dc, L"View iteration", {638, 258, 733, 284}, RGB(194, 207, 223), 13,
+    draw_text(dc, L"View iteration", {816, 258, 911, 284}, RGB(194, 207, 223), 13,
               FW_SEMIBOLD);
     const int chart_top = kChartTop;
     const int chart_gap = 18;
@@ -589,28 +671,74 @@ void draw_window(HDC dc, RECT client) {
 void layout_controls(HWND window) {
     RECT client;
     GetClientRect(window, &client);
-    const int width = client.right;
+    const int width = unscale_for_dpi(client.right);
     const int side = 38;
     const int gap = 18;
     const int group_width = (width - 2 * side - 3 * gap) / 4;
+    const auto move = [](HWND control, int x, int y, int w, int h) {
+        MoveWindow(control, scale_for_dpi(x), scale_for_dpi(y),
+                   scale_for_dpi(w), scale_for_dpi(h), TRUE);
+    };
     for (int i = 0; i < 4; ++i) {
         const int x = side + i * (group_width + gap);
-        MoveWindow(g_edits[i], x, 128, 84, 26, TRUE);
-        MoveWindow(g_tracks[i], x + 92, 125, group_width - 92, 32, TRUE);
+        move(g_edits[i], x, 128, 84, 26);
+        move(g_tracks[i], x + 92, 125, group_width - 92, 32);
     }
-    MoveWindow(GetDlgItem(window, kRoundingModeButton), side, 201, 160, 32, TRUE);
-    MoveWindow(GetDlgItem(window, kEstimateButton), 208, 201, 142, 32, TRUE);
-    MoveWindow(GetDlgItem(window, kExportButton), 360, 201, 110, 32, TRUE);
-    MoveWindow(GetDlgItem(window, kZoomOutButton), width - 326, 201, 84, 32, TRUE);
-    MoveWindow(GetDlgItem(window, kZoomInButton), width - 232, 201, 84, 32, TRUE);
-    MoveWindow(GetDlgItem(window, kResetScaleButton), width - 138, 201, 100, 32, TRUE);
-    MoveWindow(GetDlgItem(window, kIterationEdit), 110, 258, 58, 26, TRUE);
-    MoveWindow(GetDlgItem(window, kEngineSelect), 212, 258, 100, 180, TRUE);
-    MoveWindow(GetDlgItem(window, kRunEngineButton), 320, 255, 58, 32, TRUE);
-    MoveWindow(GetDlgItem(window, kViewHistoryButton), 386, 255, 110, 32, TRUE);
-    MoveWindow(GetDlgItem(window, kExportHistoryButton), 504, 255, 122, 32, TRUE);
-    MoveWindow(g_iteration_track, 733, 253, std::max(80, width - 38 - 733), 35, TRUE);
+    move(GetDlgItem(window, kRoundingModeButton), side, 201, 160, 32);
+    move(GetDlgItem(window, kEstimateButton), 208, 201, 142, 32);
+    move(GetDlgItem(window, kExportButton), 360, 201, 110, 32);
+    move(GetDlgItem(window, kZoomOutButton), width - 326, 201, 84, 32);
+    move(GetDlgItem(window, kZoomInButton), width - 232, 201, 84, 32);
+    move(GetDlgItem(window, kResetScaleButton), width - 138, 201, 100, 32);
+    move(GetDlgItem(window, kIterationEdit), 110, 258, 58, 26);
+    move(GetDlgItem(window, kEngineSelect), 212, 258, 160, 260);
+    move(GetDlgItem(window, kKernelEdit), 380, 258, 110, 26);
+    move(GetDlgItem(window, kRunEngineButton), 498, 255, 58, 32);
+    move(GetDlgItem(window, kViewHistoryButton), 564, 255, 110, 32);
+    move(GetDlgItem(window, kExportHistoryButton), 682, 255, 122, 32);
+    move(g_iteration_track, 915, 253, std::max(80, width - 38 - 915), 35);
+    SendMessageW(GetDlgItem(window, kEngineSelect), CB_SETDROPPEDWIDTH,
+                 static_cast<WPARAM>(scale_for_dpi(260)), 0);
     InvalidateRect(window, nullptr, FALSE);
+}
+
+void update_control_font(HWND window) {
+    HFONT font = CreateFontW(scale_for_dpi(15), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                             CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    if (font == nullptr) {
+        set_status(L"The control font could not be updated for the display scale.");
+        return;
+    }
+    const int ids[] = {kMeanEdit, kSigmaEdit, kWidthEdit, kGrainEdit,
+                       kIterationEdit, kEngineSelect, kKernelEdit};
+    for (int id : ids) {
+        HWND control = GetDlgItem(window, id);
+        if (control != nullptr) {
+            SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+        }
+    }
+    HFONT previous = g_control_font;
+    g_control_font = font;
+    if (previous != nullptr) {
+        DeleteObject(previous);
+    }
+}
+
+void draw_scaled_window(HDC dc, RECT client) {
+    const int saved = SaveDC(dc);
+    if (saved == 0) {
+        OutputDebugStringW(L"Could not scale the window drawing context.\n");
+        draw_window(dc, client);
+        return;
+    }
+    SetMapMode(dc, MM_ANISOTROPIC);
+    SetWindowExtEx(dc, kDefaultDpi, kDefaultDpi, nullptr);
+    SetViewportExtEx(dc, static_cast<int>(g_dpi), static_cast<int>(g_dpi), nullptr);
+    client.right = unscale_for_dpi(client.right);
+    client.bottom = unscale_for_dpi(client.bottom);
+    draw_window(dc, client);
+    RestoreDC(dc, saved);
 }
 
 LRESULT CALLBACK button_subclass(HWND button, UINT message, WPARAM wparam, LPARAM lparam,
@@ -661,7 +789,7 @@ void draw_button(const DRAWITEMSTRUCT& item) {
     HBRUSH brush = CreateSolidBrush(background);
     HGDIOBJ old_pen = SelectObject(dc, pen);
     HGDIOBJ old_brush = SelectObject(dc, brush);
-    RoundRect(dc, 0, 0, width, height, 10, 10);
+    RoundRect(dc, 0, 0, width, height, scale_for_dpi(10), scale_for_dpi(10));
     SelectObject(dc, old_brush);
     SelectObject(dc, old_pen);
     DeleteObject(brush);
@@ -670,9 +798,10 @@ void draw_button(const DRAWITEMSTRUCT& item) {
     wchar_t text[80] = {};
     GetWindowTextW(item.hwndItem, text, 80);
     draw_text(dc, text, rect, disabled ? RGB(128, 141, 156) : RGB(225, 235, 248),
-              13, FW_SEMIBOLD, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+              scale_for_dpi(13), FW_SEMIBOLD, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     if ((item.itemState & ODS_FOCUS) != 0 && (item.itemState & ODS_NOFOCUSRECT) == 0) {
-        RECT focus = {5, 5, width - 5, height - 5};
+        const int inset = scale_for_dpi(5);
+        RECT focus = {inset, inset, width - inset, height - inset};
         DrawFocusRect(dc, &focus);
     }
     if (dc == buffer) {
@@ -686,6 +815,30 @@ void draw_button(const DRAWITEMSTRUCT& item) {
     if (buffer != nullptr) {
         DeleteDC(buffer);
     }
+}
+
+const engine::EngineOption g_custom_option = {L"Custom kernel...", nullptr};
+
+// Reads integers separated by spaces, commas or brackets, e.g. "[1 2 1]".
+std::vector<std::int64_t> parse_kernel(const std::wstring& text) {
+    std::vector<std::int64_t> kernel;
+    const wchar_t* cursor = text.c_str();
+    while (*cursor != L'\0') {
+        if (std::wcschr(L" \t,;[]()", *cursor) != nullptr) {
+            ++cursor;
+            continue;
+        }
+        wchar_t* end = nullptr;
+        errno = 0;
+        const long long value = std::wcstoll(cursor, &end, 10);
+        if (end == cursor || errno == ERANGE ||
+            (*end != L'\0' && std::wcschr(L" \t,;[]()", *end) == nullptr)) {
+            throw std::invalid_argument("The kernel must be a list of integers, e.g. 1 2 1.");
+        }
+        kernel.push_back(value);
+        cursor = end;
+    }
+    return kernel;
 }
 
 bool add_engine_option(HWND selector, const engine::EngineOption& option) {
@@ -754,6 +907,14 @@ bool create_controls(HWND window) {
             return false;
         }
     }
+    if (!add_engine_option(selector, g_custom_option)) {
+        return false;
+    }
+    CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"1 2 1",
+                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL | WS_DISABLED,
+                    0, 0, 0, 0, window,
+                    reinterpret_cast<HMENU>(static_cast<INT_PTR>(kKernelEdit)),
+                    GetModuleHandleW(nullptr), nullptr);
     if (SendMessageW(selector, CB_SETCURSEL, 0, 0) == CB_ERR) {
         return false;
     }
@@ -767,6 +928,8 @@ bool create_controls(HWND window) {
         SendMessageW(GetDlgItem(window, kIterationEdit), WM_SETFONT,
                      reinterpret_cast<WPARAM>(g_control_font), TRUE);
         SendMessageW(selector, WM_SETFONT, reinterpret_cast<WPARAM>(g_control_font), TRUE);
+        SendMessageW(GetDlgItem(window, kKernelEdit), WM_SETFONT,
+                     reinterpret_cast<WPARAM>(g_control_font), TRUE);
     }
     const int button_ids[] = {kEstimateButton, kExportButton, kZoomOutButton,
                               kZoomInButton, kResetScaleButton, kRoundingModeButton,
@@ -852,11 +1015,10 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
     switch (message) {
         case WM_CREATE: {
             g_window = window;
+            const UINT dpi = GetDpiForWindow(window);
+            g_dpi = dpi != 0 ? dpi : kDefaultDpi;
             g_control_background = CreateSolidBrush(RGB(19, 29, 43));
-            g_control_font = CreateFontW(15, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                                         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                                         CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
-                                         L"Segoe UI");
+            update_control_font(window);
             INITCOMMONCONTROLSEX controls = {sizeof(controls), ICC_BAR_CLASSES};
             InitCommonControlsEx(&controls);
             if (!create_controls(window)) {
@@ -891,8 +1053,10 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             ScreenToClient(window, &point);
             RECT client;
             GetClientRect(window, &client);
-            if (!g_show_history && point.x >= 22 && point.x < client.right - 22 &&
-                point.y >= kChartTop && point.y < client.bottom - 66) {
+            if (!g_show_history && point.x >= scale_for_dpi(22) &&
+                point.x < client.right - scale_for_dpi(22) &&
+                point.y >= scale_for_dpi(kChartTop) &&
+                point.y < client.bottom - scale_for_dpi(66)) {
                 change_zoom(static_cast<double>(GET_WHEEL_DELTA_WPARAM(wparam)) /
                             WHEEL_DELTA);
                 return 0;
@@ -923,10 +1087,25 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                 layout_controls(window);
             }
             return 0;
+        case WM_DPICHANGED: {
+            const UINT dpi = HIWORD(wparam);
+            if (dpi == 0) {
+                set_status(L"The display reported an invalid DPI.");
+                return 0;
+            }
+            g_dpi = dpi;
+            update_control_font(window);
+            const RECT* suggested = reinterpret_cast<const RECT*>(lparam);
+            SetWindowPos(window, nullptr, suggested->left, suggested->top,
+                         suggested->right - suggested->left, suggested->bottom - suggested->top,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+            layout_controls(window);
+            return 0;
+        }
         case WM_GETMINMAXINFO: {
             auto* limits = reinterpret_cast<MINMAXINFO*>(lparam);
-            limits->ptMinTrackSize.x = 920;
-            limits->ptMinTrackSize.y = 680;
+            limits->ptMinTrackSize.x = scale_for_dpi(1040);
+            limits->ptMinTrackSize.y = scale_for_dpi(680);
             return 0;
         }
         case WM_HSCROLL: {
@@ -957,6 +1136,15 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                 commit_edit(LOWORD(wparam));
                 return 0;
             }
+            if (LOWORD(wparam) == kEngineSelect && HIWORD(wparam) == CBN_SELCHANGE) {
+                const bool custom =
+                    selected_engine(GetDlgItem(window, kEngineSelect)) == &g_custom_option;
+                EnableWindow(GetDlgItem(window, kKernelEdit), custom ? TRUE : FALSE);
+                if (custom) {
+                    set_status(L"Enter an odd-length list of non-negative integers, e.g. 1 2 1.");
+                }
+                return 0;
+            }
             if (LOWORD(wparam) == kEstimateButton && HIWORD(wparam) == BN_CLICKED) {
                 try {
                     g_fit = bell::estimate_parameters(g_histogram);
@@ -976,7 +1164,23 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             }
             if (LOWORD(wparam) == kRunEngineButton && HIWORD(wparam) == BN_CLICKED) {
                 const engine::EngineOption* option = selected_engine(GetDlgItem(window, kEngineSelect));
-                if (option == nullptr || option->transformation == nullptr) {
+                std::optional<engine::KernelConvolution> custom_rule;
+                const engine::Transformation* rule = option ? option->transformation : nullptr;
+                if (option == &g_custom_option) {
+                    wchar_t kernel_text[256] = {};
+                    GetWindowTextW(GetDlgItem(window, kKernelEdit), kernel_text, 256);
+                    try {
+                        custom_rule.emplace(parse_kernel(kernel_text));
+                        rule = &*custom_rule;
+                    } catch (const std::exception& error) {
+                        const std::wstring message = widen_ascii(error.what());
+                        set_status(message);
+                        MessageBoxW(window, message.c_str(), L"Invalid kernel",
+                                    MB_OK | MB_ICONWARNING);
+                        return 0;
+                    }
+                }
+                if (option == nullptr || rule == nullptr) {
                     set_status(L"Select a valid transformation rule before running.");
                     MessageBoxW(window, L"Select a valid transformation rule before running.",
                                 L"No rule selected", MB_OK | MB_ICONWARNING);
@@ -995,7 +1199,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                     set_status(std::wstring(L"Running ") + option->name +
                                L" transformations and fitting parameters...");
                     UpdateWindow(window);
-                    g_history = adapter::run(g_histogram, *option->transformation,
+                    g_history = adapter::run(g_histogram, *rule,
                                              static_cast<std::size_t>(count));
                     g_history_rule = option->name;
                     g_show_history = false;
@@ -1079,7 +1283,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                                                                client.bottom);
             if (buffer != nullptr && bitmap != nullptr) {
                 HGDIOBJ previous = SelectObject(buffer, bitmap);
-                draw_window(buffer, client);
+                draw_scaled_window(buffer, client);
                 BitBlt(target, 0, 0, client.right, client.bottom, buffer, 0, 0, SRCCOPY);
                 SelectObject(buffer, previous);
                 DeleteObject(bitmap);
@@ -1091,7 +1295,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                 if (buffer != nullptr) {
                     DeleteDC(buffer);
                 }
-                draw_window(target, client);
+                draw_scaled_window(target, client);
             }
             EndPaint(window, &paint);
             return 0;
@@ -1118,6 +1322,16 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
+    if (!SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) &&
+        !SetProcessDPIAware()) {
+        OutputDebugStringW(L"Could not set process DPI awareness; using the existing setting.\n");
+    }
+    GdiPlusSession graphics;
+    if (graphics.status() != Gdiplus::Ok) {
+        MessageBoxW(nullptr, L"Graph rendering could not be initialized.",
+                    L"Startup error", MB_OK | MB_ICONERROR);
+        return 1;
+    }
     INITCOMMONCONTROLSEX controls = {sizeof(controls), ICC_BAR_CLASSES};
     InitCommonControlsEx(&controls);
 
@@ -1135,9 +1349,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
         return 1;
     }
 
+    const UINT system_dpi = GetDpiForSystem();
+    g_dpi = system_dpi != 0 ? system_dpi : kDefaultDpi;
     g_window = CreateWindowExW(0, window_class.lpszClassName, L"Bell Discretiser",
                                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-                               CW_USEDEFAULT, CW_USEDEFAULT, 1280, 820,
+                               CW_USEDEFAULT, CW_USEDEFAULT, scale_for_dpi(1280),
+                               scale_for_dpi(820),
                                nullptr, nullptr, instance, nullptr);
     if (g_window == nullptr) {
         MessageBoxW(nullptr, L"The application window could not be created.",
