@@ -90,3 +90,16 @@ were updated to use the new paths.
 - `engine` now links `bell_discretiser` (it uses the fit and discretiser).
 - `applications/run_bell_discretiser.ps1` (in the repo) configures with Ninja into `build/`, builds, optionally tests (`-Test`), and launches. The earlier launcher outside the repo no longer exists.
 - Verified: all three CTest tests pass, and the script ran from another directory and started a responsive app. Not yet committed; the tracked `bell-discretiser.exe` is stale.
+
+## 2D separable grid + OpenGL surface viewer
+- Added grid2d library (separable per-axis rules, Sheppard-corrected moment match, default grain 1e-14 because 1e-12 drifted sigma ~4e-9/iter) and bell-surface-viewer (legacy OpenGL, GDI+ PNG screenshots).
+- Tests: grid2d and surface-viewer-selftest (CTest). Run viewer via applications\run_bell_discretiser.ps1 -Viewer.
+- Gotcha: Start-Process -ArgumentList with paths containing spaces splits args and the viewer shows its help box; use relative paths.
+- Not done: coupled 2D rules, GUI integration, D3D11/shader upgrade.
+- Fixed: viewer exited immediately because the multisample probe window (same class) posted WM_QUIT on destroy; floor lines z-fought with the flat surface (now drawn after the mesh, lifted, depth-write off); footer help was clipped (now two lines).
+- Added applications\run_surface_viewer.ps1. Known: correlated (rho != 0) starts compute slowly (~0.2 s/iteration); optimisation idea: share erf evaluations across cells in grid2d discretise.
+
+## Integrated iteration controls
+- The 2D viewer has main-window inputs for both axis rules, Gaussian parameters, grid widths, grain and iteration count, plus a timeline. It computes the initial history on a worker; edits require Recalculate and disable the stale timeline. The worker reports progress and limits history to 64 million cells.
+- The 1D app calculates its initial history automatically. Changes invalidate its main-window timeline until Recalc. Its calculation currently runs on the UI thread.
+- Focused Win32 tests cover startup, recalculation, independent axis selection, invalid inputs and timeline selection. Screenshot self-test still checks the OpenGL render.

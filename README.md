@@ -56,7 +56,7 @@ g++ -std=c++17 -O2 -Wall -Wextra -Iinclude -Iadapter\include -Iengine\include te
 - Adjust mean, standard deviation, bin width, and grain size with the sliders or numeric fields; the plots update immediately.
 - **Estimate μ and σ** fits the current quantized histogram and overlays the fitted Gaussian.
 - **Export JSON** saves the source parameters, generated bins, and (if computed) fit.
-- Select a transformation rule, enter an iteration count, and select **Run**. Explore the result with the iteration slider, **View history**, or **Export history**. Changing the selection does not change existing history until a new run.
+- The default transformation history is calculated at startup. Use the main-window iteration slider to explore it, or use **View history** and **Export history**. After changing inputs, a rule, or the iteration count, select **Recalc** to calculate a new history; the slider is disabled while the old history is invalid.
 - Rules: **Identity**; several **Convolve [...]** presets that convolve the histogram with a sum-normalised odd-length kernel, refit the bell curve, and rebuild the histogram at a grain size of at most 1e-12 so tiny parameter changes register (the "small step" and "tiny step" presets change the curve very slowly); and **Custom kernel...**, which enables the kernel box so you can type an odd-length list of non-negative integers with a positive sum, such as `1 2 1` or `[1, 4, 6, 4, 1]`. The first iteration of a convolution rule re-grids the coarse input, so its fit can jump once. See [engine/README.md](engine/README.md).
 - Scroll over either graph or use **Zoom +** / **Zoom −** to smoothly zoom both graphs. Zoom scales both axes, keeps y=0 fixed, and centers x on the Gaussian mean. The selected zoom and x-span persist when parameters change; the view follows the mean. Zoom is limited to 10%–3200%.
 - Graph lines are antialiased and the window scales for display DPI. On Windows
@@ -71,6 +71,10 @@ Bins are anchored at integer multiples of the bin width from zero. The display o
 Include `bell_discretiser.h` and link `bell_discretiser.cpp` (or the CMake library). The `bell::Parameters`, `bell::discretise`, `bell::estimate_parameters`, and `bell::to_json` APIs support use from other C++ programs. The bin origin is exposed in the API and defaults to zero.
 
 For adding transformation rules, see the [engine guide](engine/README.md).
+
+## 2D grid and surface viewer
+
+`grid2d` extends the engine to a 2D grid with independent per-axis (separable) rules, and `bell-surface-viewer` renders it as a rotatable OpenGL surface. Launch it with `applications\run_surface_viewer.ps1`. Choose the rules and parameters above the surface and use its main-window slider to explore the calculated iterations. See [grid2d/README.md](grid2d/README.md).
 
 ## Interchange format
 

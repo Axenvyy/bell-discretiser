@@ -12,12 +12,15 @@
     Runs CTest after building.
 .PARAMETER NoRun
     Builds (and tests) without launching the app.
+.PARAMETER Viewer
+    Launches the 2D OpenGL surface viewer instead of the 1D app.
 #>
 param(
     [ValidateSet('Debug', 'Release')][string]$Config = 'Debug',
     [switch]$Clean,
     [switch]$Test,
-    [switch]$NoRun
+    [switch]$NoRun,
+    [switch]$Viewer
 )
 
 $ErrorActionPreference = 'Stop'
@@ -73,7 +76,7 @@ try {
     }
 
     if (-not $NoRun) {
-        $app = Join-Path $buildDir 'bell-discretiser.exe'
+        $app = Join-Path $buildDir ($(if ($Viewer) { 'bell-surface-viewer.exe' } else { 'bell-discretiser.exe' }))
         if (-not (Test-Path $app)) { throw "Missing $app after build." }
         Write-Host "Starting $app"
         Start-Process -FilePath $app -WorkingDirectory $projectRoot

@@ -15,6 +15,32 @@ bool close_enough(double a, double b) {
     return std::abs(a - b) < 1e-8;
 }
 
+void test_automatic_history(HWND window) {
+    MSG message = {};
+    require(PeekMessageW(&message, window, kInitialCalculation, kInitialCalculation, PM_REMOVE),
+            "Startup should queue an automatic calculation.");
+    DispatchMessageW(&message);
+    require(GetParent(g_iteration_track) == window &&
+                g_history.has_value() && g_history->iterations.size() == 11 &&
+                IsWindowEnabled(g_iteration_track),
+            "Startup should calculate history and enable the iteration slider.");
+    SetWindowTextW(GetDlgItem(window, kIterationEdit), L"2");
+    require(!g_history.has_value() && !IsWindowEnabled(g_iteration_track),
+            "Changing the iteration count should invalidate stale history.");
+    SendMessageW(window, WM_COMMAND, MAKEWPARAM(kRunEngineButton, BN_CLICKED), 0);
+    require(g_history.has_value() && g_history->iterations.size() == 3 &&
+                IsWindowEnabled(g_iteration_track),
+            "Recalculation should restore the slider for the new history.");
+    SendMessageW(g_iteration_track, TBM_SETPOS, TRUE, 1);
+    SendMessageW(window, WM_HSCROLL, TB_THUMBTRACK, reinterpret_cast<LPARAM>(g_iteration_track));
+    require(g_view_iteration == 1 && viewed_iteration()->number == 1,
+            "Moving the slider should show the selected iteration.");
+    SetWindowTextW(g_edits[0], L"0.25");
+    require(!g_history.has_value() && !IsWindowEnabled(g_iteration_track),
+            "Editing a model parameter should invalidate the old history immediately.");
+    sync_control(0);
+}
+
 void test_layout(HWND window) {
     const int ids[] = {kMeanEdit, kSigmaEdit, kWidthEdit, kGrainEdit,
                        kMeanTrack, kSigmaTrack, kWidthTrack, kGrainTrack,
@@ -242,6 +268,9 @@ void test_custom_kernel(HWND window) {
     require(g_history.has_value() && g_history->iterations.size() == 3 &&
                 g_history_rule == L"Custom kernel...",
             "A valid custom kernel should run.");
+    SetWindowTextW(kernel, L"1 2 1");
+    require(!g_history.has_value() && !IsWindowEnabled(g_iteration_track),
+            "Editing a custom kernel should invalidate the old history.");
     SendMessageW(selector, CB_SETCURSEL, 0, 0);
     SendMessageW(window, WM_COMMAND, MAKEWPARAM(kEngineSelect, CBN_SELCHANGE), 0);
 }
@@ -475,6 +504,7 @@ int main() {
                                  nullptr, nullptr, window_class.hInstance, nullptr);
         require(window != nullptr, "Could not create test window.");
         test_layout(window);
+        test_automatic_history(window);
         test_rounding_mode(window);
         test_adapter_ui(window);
         test_engine_selection(window);

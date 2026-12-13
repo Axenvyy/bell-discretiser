@@ -55,6 +55,7 @@ constexpr int kIterationTrack = 309;
 constexpr int kExportHistoryButton = 308;
 constexpr int kChartTop = 311;
 constexpr UINT_PTR kZoomTimer = 1;
+constexpr UINT kInitialCalculation = WM_APP + 1;
 constexpr double kZoomStep = 1.2;
 constexpr double kMinZoom = 0.1;
 constexpr double kMaxZoom = 32.0;
@@ -247,6 +248,7 @@ void refresh_model() {
         g_history_rule.clear();
         g_show_history = false;
         g_view_iteration = 0;
+        g_status = L"Settings changed. Select Recalc to update the iteration history.";
         if (g_window != nullptr) {
             SetWindowTextW(GetDlgItem(g_window, kViewHistoryButton), L"View history");
             EnableWindow(g_iteration_track, FALSE);
@@ -259,6 +261,19 @@ void refresh_model() {
 void set_status(const std::wstring& text) {
     g_status = text;
     InvalidateRect(g_window, nullptr, FALSE);
+}
+
+void invalidate_history() {
+    g_history.reset();
+    g_history_rule.clear();
+    g_show_history = false;
+    g_view_iteration = 0;
+    if (g_iteration_track != nullptr) {
+        EnableWindow(g_iteration_track, FALSE);
+        SendMessageW(g_iteration_track, TBM_SETPOS, TRUE, 0);
+        SetWindowTextW(GetDlgItem(g_window, kViewHistoryButton), L"View history");
+        set_status(L"Settings changed. Select Recalc to update the iteration history.");
+    }
 }
 
 void change_zoom(double steps) {
@@ -936,7 +951,7 @@ bool create_controls(HWND window) {
                               kRunEngineButton, kViewHistoryButton, kExportHistoryButton};
     const wchar_t* button_labels[] = {L"Estimate μ and σ", L"Export JSON", L"Zoom −",
                                       L"Zoom +", L"Reset scale", L"Mode 1: ceil first",
-                                      L"Run", L"View history", L"Export history"};
+                                      L"Recalc", L"View history", L"Export history"};
     for (int i = 0; i < 9; ++i) {
         HWND button = CreateWindowExW(
             0, L"BUTTON", button_labels[i], WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
@@ -1028,11 +1043,17 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             }
             try {
                 refresh_model();
+                if (!PostMessageW(window, kInitialCalculation, 0, 0)) {
+                    set_status(L"Could not start the initial calculation. Select Recalc.");
+                }
             } catch (const std::exception& error) {
                 set_status(widen_ascii(error.what()));
             }
             return 0;
         }
+        case kInitialCalculation:
+            SendMessageW(window, WM_COMMAND, MAKEWPARAM(kRunEngineButton, BN_CLICKED), 0);
+            return 0;
         case WM_CTLCOLOREDIT:
         case WM_CTLCOLORSTATIC:
             if (g_control_background != nullptr) {
@@ -1132,11 +1153,19 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             return 0;
         }
         case WM_COMMAND:
+            if (!g_syncing_controls && HIWORD(wparam) == EN_CHANGE &&
+                ((LOWORD(wparam) >= kMeanEdit && LOWORD(wparam) <= kGrainEdit) ||
+                 LOWORD(wparam) == kIterationEdit || LOWORD(wparam) == kKernelEdit) &&
+                g_iteration_track != nullptr) {
+                invalidate_history();
+                return 0;
+            }
             if (HIWORD(wparam) == EN_KILLFOCUS && !g_syncing_controls) {
                 commit_edit(LOWORD(wparam));
                 return 0;
             }
             if (LOWORD(wparam) == kEngineSelect && HIWORD(wparam) == CBN_SELCHANGE) {
+                invalidate_history();
                 const bool custom =
                     selected_engine(GetDlgItem(window, kEngineSelect)) == &g_custom_option;
                 EnableWindow(GetDlgItem(window, kKernelEdit), custom ? TRUE : FALSE);
@@ -1191,6 +1220,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                 wchar_t* end = nullptr;
                 const unsigned long count = std::wcstoul(text, &end, 10);
                 if (end == text || *end != L'\0' || text[0] == L'-' || count > 1000) {
+                    set_status(L"Enter an iteration count from 0 to 1000.");
                     MessageBoxW(window, L"Enter an iteration count from 0 to 1000.",
                                 L"Invalid iteration count", MB_OK | MB_ICONWARNING);
                     return 0;
@@ -1221,7 +1251,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             }
             if (LOWORD(wparam) == kViewHistoryButton && HIWORD(wparam) == BN_CLICKED) {
                 if (!g_history.has_value()) {
-                    MessageBoxW(window, L"Run a transformation rule first.",
+                    MessageBoxW(window, L"Calculate a transformation history first.",
                                 L"No history", MB_OK | MB_ICONINFORMATION);
                     return 0;
                 }
@@ -1233,7 +1263,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             }
             if (LOWORD(wparam) == kExportHistoryButton && HIWORD(wparam) == BN_CLICKED) {
                 if (!g_history.has_value()) {
-                    MessageBoxW(window, L"Run a transformation rule first.",
+                    MessageBoxW(window, L"Calculate a transformation history first.",
                                 L"No history", MB_OK | MB_ICONINFORMATION);
                     return 0;
                 }
